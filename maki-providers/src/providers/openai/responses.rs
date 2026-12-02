@@ -564,15 +564,17 @@ fn parse_usage(event: &Value) -> Option<TokenUsage> {
     let input_tokens = u["input_tokens"].as_u64().unwrap_or(0);
     let output_tokens = u["output_tokens"].as_u64().unwrap_or(0);
 
-    let cached = u["input_tokens_details"]["cached_tokens"]
-        .as_u64()
-        .unwrap_or(0);
+    let details = &u["input_tokens_details"];
+    let cached = details["cached_tokens"].as_u64().unwrap_or(0);
+    let cache_write = details["cache_write_tokens"].as_u64().unwrap_or(0);
 
     Some(TokenUsage {
-        input: input_tokens.saturating_sub(cached),
+        input: input_tokens
+            .saturating_sub(cached)
+            .saturating_sub(cache_write),
         output: output_tokens,
         cache_read: cached,
-        cache_creation: 0,
+        cache_creation: cache_write,
         cost: copilot_usd(&event["copilot_usage"]),
     })
 }
@@ -762,6 +764,24 @@ data: {\"response\":{\"status\":\"completed\",\"usage\":{\"input_tokens\":100,\"
             })
             .collect();
         assert_eq!(deltas, vec!["Hello", " world"]);
+    }
+
+    /// `input_tokens` is the total of fresh input, reads and writes, and
+    /// OpenAI documents writes at `input_tokens_details.cache_write_tokens`.
+    #[tokio::test]
+    async fn parse_sse_cache_write_tokens() {
+        let sse = "\
+event: response.completed\n\
+data: {\"response\":{\"status\":\"completed\",\"usage\":{\"input_tokens\":100,\"output_tokens\":10,\"input_tokens_details\":{\"cached_tokens\":40,\"cache_write_tokens\":30}}}}\n\
+\n";
+
+        let (resp, _events) = run_sse(sse).await;
+        let resp = resp.unwrap();
+
+        assert_eq!(resp.usage.input, 30);
+        assert_eq!(resp.usage.cache_read, 40);
+        assert_eq!(resp.usage.cache_creation, 30);
+        assert_eq!(resp.usage.output, 10);
     }
 
     #[tokio::test]

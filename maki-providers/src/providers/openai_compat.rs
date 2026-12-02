@@ -557,10 +557,18 @@ struct ChunkChoice {
     finish_reason: Option<String>,
 }
 
-#[derive(Deserialize)]
+#[derive(Default, Deserialize)]
 struct PromptTokensDetails {
     #[serde(default)]
     cached_tokens: u64,
+    /// OpenAI Chat Completions reports cache writes here.
+    #[serde(default)]
+    cache_write_tokens: u64,
+    /// Gateways report cache writes under either of these names.
+    #[serde(default)]
+    cache_creation_tokens: u64,
+    #[serde(default)]
+    cache_creation_input_tokens: u64,
 }
 
 #[derive(Deserialize)]
@@ -569,10 +577,16 @@ struct ChunkUsage {
     prompt_tokens: u64,
     #[serde(default)]
     completion_tokens: u64,
-    prompt_tokens_details: Option<PromptTokensDetails>,
+    #[serde(default)]
+    prompt_tokens_details: PromptTokensDetails,
     /// DeepSeek reports cache hits here instead of `prompt_tokens_details`.
     #[serde(default)]
     prompt_cache_hit_tokens: u64,
+    /// Top-level write fields some gateways use instead of `prompt_tokens_details`.
+    #[serde(default)]
+    cache_creation_input_tokens: u64,
+    #[serde(default)]
+    cache_write_tokens: u64,
     /// What the request billed, which routers like OpenRouter attach to usage.
     #[serde(default, deserialize_with = "lenient_cost")]
     cost: Option<f64>,
@@ -740,13 +754,25 @@ pub async fn parse_sse(
         if let Some(u) = chunk.usage {
             let cached = u
                 .prompt_tokens_details
-                .map_or(0, |d| d.cached_tokens)
+                .cached_tokens
                 .max(u.prompt_cache_hit_tokens);
+            // A chunk names its writes under one of several keys, so the
+            // largest reported count is the write total, not the sum.
+            let cache_write = u
+                .prompt_tokens_details
+                .cache_write_tokens
+                .max(u.prompt_tokens_details.cache_creation_tokens)
+                .max(u.prompt_tokens_details.cache_creation_input_tokens)
+                .max(u.cache_creation_input_tokens)
+                .max(u.cache_write_tokens);
             usage = TokenUsage {
-                input: u.prompt_tokens.saturating_sub(cached),
+                input: u
+                    .prompt_tokens
+                    .saturating_sub(cached)
+                    .saturating_sub(cache_write),
                 output: u.completion_tokens,
                 cache_read: cached,
-                cache_creation: 0,
+                cache_creation: cache_write,
                 cost: u
                     .cost
                     .filter(|_| usage_cost)
@@ -994,6 +1020,57 @@ data: [DONE]\n\n";
         assert_eq!(resp.usage.input, 20);
         assert_eq!(resp.usage.cache_read, 80);
         assert_eq!(resp.usage.output, 10);
+    }
+
+    /// `prompt_tokens` is the total of fresh input, reads and writes, and a
+    /// chunk names its writes under one of several keys depending on the
+    /// gateway. Writes land in `cache_creation`, not in `input`.
+    #[test_case(json!({"cached_tokens": 40, "cache_write_tokens": 30}), 30, 40, 30 ; "openai_cache_write_tokens")]
+    #[test_case(json!({"cache_creation_tokens": 30}), 70, 0, 30 ; "gateway_cache_creation_tokens")]
+    #[test_case(json!({"cache_creation_input_tokens": 30}), 70, 0, 30 ; "gateway_cache_creation_input_tokens")]
+    #[tokio::test]
+    async fn parse_sse_cache_write_tokens_in_details(
+        details: Value,
+        expected_input: u64,
+        expected_read: u64,
+        expected_creation: u64,
+    ) {
+        let chunk = json!({
+            "choices": [{"finish_reason": "stop", "delta": {}}],
+            "usage": {"prompt_tokens": 100, "completion_tokens": 10, "prompt_tokens_details": details},
+        });
+        let sse = format!("data: {chunk}\n\ndata: [DONE]\n\n");
+
+        let (tx, _rx) = unbounded_channel();
+        let resp = parse_sse(sse_body(sse.as_bytes()), &tx, false)
+            .await
+            .unwrap();
+
+        assert_eq!(resp.usage.input, expected_input);
+        assert_eq!(resp.usage.cache_read, expected_read);
+        assert_eq!(resp.usage.cache_creation, expected_creation);
+        assert_eq!(resp.usage.output, 10);
+    }
+
+    #[test_case("cache_write_tokens" ; "cache_write_tokens")]
+    #[test_case("cache_creation_input_tokens" ; "cache_creation_input_tokens")]
+    #[tokio::test]
+    async fn parse_sse_top_level_cache_write_tokens(field: &str) {
+        let usage = json!({"prompt_tokens": 100, "completion_tokens": 10, field: 25});
+        let chunk = json!({
+            "choices": [{"finish_reason": "stop", "delta": {}}],
+            "usage": usage,
+        });
+        let sse = format!("data: {chunk}\n\ndata: [DONE]\n\n");
+
+        let (tx, _rx) = unbounded_channel();
+        let resp = parse_sse(sse_body(sse.as_bytes()), &tx, false)
+            .await
+            .unwrap();
+
+        assert_eq!(resp.usage.input, 75);
+        assert_eq!(resp.usage.cache_creation, 25);
+        assert_eq!(resp.usage.cache_read, 0);
     }
 
     /// OpenRouter quotes the bill on the same chunk as the token counts, so the
