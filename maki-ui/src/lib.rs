@@ -112,6 +112,7 @@ pub fn terminal_width() -> Option<u16> {
     crossterm::terminal::size().ok().map(|(w, _)| w)
 }
 
+pub use agent::AcpAgentConfig;
 pub use event_loop::EventLoopParams;
 
 /// How a UI generation ended. On `Reload`, each tab carries its in-memory

@@ -86,7 +86,7 @@ fn render_code(
         })
         .collect();
 
-    if has_truncation {
+    if has_truncation && max_lines > 0 {
         lines.push(truncation_line(hidden));
     }
     (lines, has_truncation)
@@ -804,6 +804,36 @@ diff_new_line_nr = { fg = "new_nr" }
                     .collect(),
             })
             .collect()
+    }
+
+    #[test]
+    fn render_code_with_zero_max_lines_hides_body_and_marks_truncated() {
+        let code = ToolOutput::ReadCode {
+            path: "snake.lua".into(),
+            start_line: 1,
+            lines: vec![
+                "local a = 1".into(),
+                "local b = 2".into(),
+                "local c = 3".into(),
+            ],
+            total_lines: 10,
+            instructions: None,
+        };
+        let limits = RenderLimits::new(SectionFlags::default(), 0);
+        let content = render_tool_content(None, Some(&code), false, limits);
+        assert!(content.lines.is_empty());
+        assert!(content.truncation.output);
+
+        let expanded = RenderLimits::new(
+            SectionFlags {
+                script: false,
+                output: true,
+            },
+            0,
+        );
+        let full = render_tool_content(None, Some(&code), false, expanded);
+        assert_eq!(full.lines.len(), 3);
+        assert!(!full.truncation.output);
     }
 
     #[test_case(&[("a.rs", &[1,2,3,4,5,6,7,8,9,10_usize] as &[usize])], 3, 4  ; "truncates_with_ellipsis")]

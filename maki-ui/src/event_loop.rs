@@ -8,7 +8,7 @@
 //! it wakes the moment any of them has something and never blocks a worker:
 //! it runs under `block_on` on the main thread.
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::future::{pending, ready};
 use std::mem;
 use std::sync::{Arc, Weak};
@@ -65,7 +65,8 @@ use tracing::{debug, info, warn};
 
 use crate::agent::model_slots::Landed;
 use crate::agent::{
-    AgentDeps, AgentHandles, ModelSlot, ModelSlots, Respawn,
+    ACP_PROVIDER_SLUG, AcpAgentConfig, AcpModelBridge, AgentDeps, AgentHandles, ModelSlot,
+    ModelSlots, Respawn,
     shared_queue::{Compaction, QueueItem, QueuedInput},
 };
 use crate::app::mode::Mode;
@@ -159,6 +160,7 @@ pub struct EventLoopParams {
     /// registered its own.
     pub handed_over: Vec<SessionMailbox>,
     pub host_prompt: HostPrompt,
+    pub acp_agent: Option<AcpAgentConfig>,
 }
 
 /// A waiting session carries what it waits on, so the two cannot disagree,
@@ -522,6 +524,8 @@ struct SpawnCtx {
     model_policy: Arc<ModelPolicy>,
     trust: TrustState,
     host_prompt: Arc<HostPrompt>,
+    acp_agent: Option<AcpAgentConfig>,
+    acp_models: Option<AcpModelBridge>,
 }
 
 impl SpawnCtx {
@@ -552,6 +556,8 @@ impl SpawnCtx {
                 timeouts: self.timeouts,
                 model_policy: Arc::clone(&self.model_policy),
                 host_prompt: Arc::clone(&self.host_prompt),
+                acp_agent: self.acp_agent.clone(),
+                acp_models: self.acp_models.clone(),
             },
         );
         let mut app = App::new(
@@ -972,6 +978,7 @@ impl<'t> EventLoop<'t> {
             trust,
             handed_over,
             host_prompt,
+            acp_agent,
         } = params;
         // Apply the config theme before the warmup thread spawns, or warmup
         // could bake the syntax palette from the old theme. It is not
@@ -995,9 +1002,13 @@ impl<'t> EventLoop<'t> {
         });
 
         let cwd = std::env::current_dir().unwrap_or_else(|_| ".".into());
-        let (mcp_handle, mcp_config_errors) = mcp::start(&cwd, project_config).await;
+        let (mcp_handle, mcp_config_errors) = if acp_agent.is_some() {
+            (None, McpConfigErrors::new(cwd))
+        } else {
+            mcp::start(&cwd, project_config).await
+        };
 
-        let provider: Arc<dyn Provider> = if needs_login {
+        let provider: Arc<dyn Provider> = if needs_login || acp_agent.is_some() {
             Arc::from(maki_providers::provider::from_model_fallback(
                 &mut model, timeouts,
             ))
@@ -1009,16 +1020,33 @@ impl<'t> EventLoop<'t> {
             provider,
         });
         let mut slots = ModelSlots::new(startup_slot, Arc::clone(&model_policy), timeouts);
-        let bg = spawn_model_fetch(Arc::clone(&model_policy));
+        let (bg, acp_models, picker_memory) = if acp_agent.is_some() {
+            let available: Arc<ArcSwapOption<ModelList>> = Arc::new(ArcSwapOption::empty());
+            let (warn_tx, warn_rx) = unbounded_channel::<String>();
+            let models_fetched = Arc::new(Notify::new());
+            let bridge = AcpModelBridge::new(Arc::clone(&available), Arc::clone(&models_fetched));
+            let bg = BackgroundModels {
+                available,
+                warn_rx,
+                warn_tx,
+                models_fetched,
+                task: AbortOnDropHandle::new(tokio::spawn(pending())),
+            };
+            let expanded = BTreeSet::from([ACP_PROVIDER_SLUG.to_owned()]);
+            (bg, Some(bridge), PickerMemory::new(Vec::new(), expanded))
+        } else {
+            let bg = spawn_model_fetch(Arc::clone(&model_policy));
+            let recent_models = read_recents(&storage)
+                .into_iter()
+                .filter(|spec| model_policy.allows(spec))
+                .collect();
+            let picker_memory = PickerMemory::new(recent_models, read_expanded_providers(&storage));
+            (bg, None, picker_memory)
+        };
         let storage_writer = Arc::new(StorageWriter::new(storage.clone(), bg.warn_tx.clone()));
 
         let notifier = terminal::TerminalNotifier::new(ui_config.notifications).await;
         let program_status = ui_config.program_status.then(ProgramStatusReporter::new);
-        let recent_models = read_recents(&storage)
-            .into_iter()
-            .filter(|spec| model_policy.allows(spec))
-            .collect();
-        let picker_memory = PickerMemory::new(recent_models, read_expanded_providers(&storage));
         let ctx = SpawnCtx {
             storage,
             config,
@@ -1040,6 +1068,8 @@ impl<'t> EventLoop<'t> {
             model_policy,
             trust,
             host_prompt: Arc::new(host_prompt),
+            acp_agent,
+            acp_models,
         };
 
         let mut runtimes: Vec<SessionRuntime> = sessions
@@ -1244,7 +1274,13 @@ impl<'t> EventLoop<'t> {
             Wake::Warn(warning) => self.focused_app().flash(warning),
             Wake::Pack(preparation) => self.finish_pack(*preparation),
             Wake::SessionOpened(answer) => self.finish_open(answer),
-            Wake::ModelsDiscovered => self.rebuild_models(),
+            Wake::ModelsDiscovered => {
+                if self.ctx.acp_models.is_some() {
+                    self.sync_acp_discovered_model();
+                } else {
+                    self.rebuild_models();
+                }
+            }
             Wake::SlotBuilt(landed) => self.land_slot(landed),
         }
         Ok(())
@@ -2604,7 +2640,59 @@ impl<'t> EventLoop<'t> {
         }
     }
 
+    fn sync_acp_discovered_model(&mut self) {
+        let Some(ref bridge) = self.ctx.acp_models else {
+            return;
+        };
+        let Some(current) = bridge.current.load_full() else {
+            return;
+        };
+        for idx in 0..self.sessions.len() {
+            let existing = self.sessions[idx].slot.load_full();
+            if existing.model.id == *current {
+                continue;
+            }
+            let mut model = existing.model.clone();
+            model.provider = Arc::from(ACP_PROVIDER_SLUG);
+            model.id = (*current).clone();
+            let slot = Arc::new(ModelSlot {
+                model,
+                provider: Arc::clone(&existing.provider),
+            });
+            self.apply_model(idx, slot);
+        }
+    }
+
     fn change_model(&mut self, spec: String, origin: PickOrigin) {
+        if self.ctx.acp_agent.is_some() {
+            let model_id = spec
+                .strip_prefix(&format!("{ACP_PROVIDER_SLUG}/"))
+                .unwrap_or(&spec)
+                .to_owned();
+            let idx = self.focused;
+            let existing = self.sessions[idx].slot.load_full();
+            let mut model = existing.model.clone();
+            model.provider = Arc::from(ACP_PROVIDER_SLUG);
+            model.id = model_id.clone();
+            let slot = Arc::new(ModelSlot {
+                model,
+                provider: Arc::clone(&existing.provider),
+            });
+            self.sessions[idx].handles.set_acp_model(model_id.clone());
+            self.apply_model(idx, slot);
+            match origin {
+                PickOrigin::Picker => self.focused_app().flash(format!("ACP model: {model_id}")),
+                PickOrigin::Lua {
+                    thinking,
+                    fast,
+                    reply_tx,
+                } => {
+                    let _ =
+                        reply_tx.send(apply_settings(&mut self.sessions[idx].app, thinking, fast));
+                }
+            }
+            return;
+        }
         let tab = Arc::downgrade(&self.sessions[self.focused].slot);
         self.wait_for_slot(spec, Wanted::Pick(Pick { tab, origin }));
     }
@@ -2676,6 +2764,9 @@ impl<'t> EventLoop<'t> {
     }
 
     fn refresh_models(&self) {
+        if self.ctx.acp_agent.is_some() {
+            return;
+        }
         fetch_models(
             Arc::clone(&self.ctx.available_models),
             Arc::clone(&self.ctx.model_policy),

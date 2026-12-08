@@ -499,6 +499,9 @@ fn format_pricing(model: &Model) -> Option<String> {
 /// A catalog-backed provider like `opencode-go` takes the name models.dev
 /// gives it.
 fn provider_display(slug: &str) -> Option<String> {
+    if slug == crate::agent::ACP_PROVIDER_SLUG {
+        return Some("ACP".to_owned());
+    }
     if let Some(spec) = ProviderRegistry::get(slug).filter(|s| !matches!(s.build, Build::Catalog)) {
         Some(spec.display_name.to_string())
     } else if let Some(info) = maki_providers::catalog_provider_if_available(slug) {

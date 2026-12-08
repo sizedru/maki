@@ -13,9 +13,10 @@ use maki_agent::tools::ToolRegistry;
 use maki_config::project::{self, ProjectDecision, TrustAnswer, TrustMode, policy_grant};
 use maki_config::{Config, ProjectConfig, load_env_files, load_permissions};
 use maki_lua::{InitFiles, Interaction, PackPlan, PackReport, PluginHost};
+use maki_providers::ModelPricing;
 use maki_providers::model::Model;
 use maki_storage::StateDir;
-use maki_ui::{OpenSession, RunOutcome};
+use maki_ui::{AcpAgentConfig, OpenSession, RunOutcome};
 
 use crate::cli::Cli;
 use crate::provider_scripts;
@@ -23,6 +24,7 @@ use crate::resume::{self, Resolved};
 use crate::setup;
 
 const FALLBACK_MODEL_SPEC: &str = "anthropic/claude-sonnet-4-20250514";
+const ACP_PROVIDER_SLUG: &str = "acp";
 const CONFIG_FALLBACK_WARNING: &str = "config reload failed, using previous config";
 const MODEL_FALLBACK_WARNING: &str = "model resolution failed, keeping previous model";
 const POLICY_GRANT_NOTICE: &str = "folder trusted by trust.paths pattern";
@@ -35,6 +37,7 @@ struct Stack {
     commands: Vec<CustomCommand>,
     model: Model,
     needs_login: bool,
+    acp_agent: Option<AcpAgentConfig>,
 }
 
 impl Stack {
@@ -175,22 +178,37 @@ async fn build_stack(
     let commands = discover_commands(cli.no_commands, launch.cwd);
 
     setup::remember_thinking(&mut config.session_defaults, launch.storage);
-    let model_result =
-        setup::resolve_model(cli.model.as_deref(), &config.provider, launch.storage).await;
-    let (model, needs_login) = match (model_result, fallback_model) {
-        (Ok((m, warning)), _) => {
-            warnings.extend(warning);
-            (m, false)
+    let acp_agent = cli
+        .acp_agent
+        .as_deref()
+        .map(|cmd| AcpAgentConfig::parse(cmd, cli.model.clone()))
+        .transpose()?;
+    let (model, needs_login) = if let Some(ref acp) = acp_agent {
+        let mut model = Model::from_spec(FALLBACK_MODEL_SPEC).expect("fallback model");
+        model.provider = Arc::from(ACP_PROVIDER_SLUG);
+        model.id = acp.display_id();
+        model.pricing = ModelPricing::ZERO;
+        model.context_window = 0;
+        model.supports_vision_override = Some(true);
+        (model, false)
+    } else {
+        let model_result =
+            setup::resolve_model(cli.model.as_deref(), &config.provider, launch.storage).await;
+        match (model_result, fallback_model) {
+            (Ok((m, warning)), _) => {
+                warnings.extend(warning);
+                (m, false)
+            }
+            (Err(e), Some(last_model)) => {
+                warnings.push(format!("{MODEL_FALLBACK_WARNING}: {e:#}"));
+                (last_model, false)
+            }
+            (Err(_), None) if !cli.print => {
+                let placeholder = Model::from_spec(FALLBACK_MODEL_SPEC).expect("fallback model");
+                (placeholder, true)
+            }
+            (Err(e), None) => return Err(e),
         }
-        (Err(e), Some(last_model)) => {
-            warnings.push(format!("{MODEL_FALLBACK_WARNING}: {e:#}"));
-            (last_model, false)
-        }
-        (Err(_), None) if !cli.print => {
-            let placeholder = Model::from_spec(FALLBACK_MODEL_SPEC).expect("fallback model");
-            (placeholder, true)
-        }
-        (Err(e), None) => return Err(e),
     };
 
     Ok((
@@ -200,6 +218,7 @@ async fn build_stack(
             commands,
             model,
             needs_login,
+            acp_agent,
         },
         super::sanitize_warnings(&warnings),
     ))
@@ -453,7 +472,7 @@ pub async fn run(mut cli: Cli, mut legacy_notice: Option<String>) -> Result<()> 
     let mut tabs = vec![open_tab(
         resolved,
         &stack.model.spec(),
-        cli.model.is_some(),
+        cli.model.is_some() || stack.acp_agent.is_some(),
         &cwd_str,
     )];
     let mut focused = 0;
@@ -524,6 +543,7 @@ pub async fn run(mut cli: Cli, mut legacy_notice: Option<String>) -> Result<()> 
                 trust: trust.state.clone(),
                 handed_over: std::mem::take(&mut handed_over),
                 host_prompt: cli.host_prompt(),
+                acp_agent: stack.acp_agent.clone(),
             },
             initial_prompt.take(),
         )

@@ -1,0 +1,2469 @@
+use std::collections::{HashMap, VecDeque};
+use std::env;
+use std::io;
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use agent_client_protocol_schema::ProtocolVersion;
+use agent_client_protocol_schema::v1::{
+    CancelNotification, ClientCapabilities, ContentBlock, Diff, Error as AcpError, ErrorCode,
+    ImageContent, Implementation, InitializeRequest, NewSessionRequest, NewSessionResponse,
+    PermissionOption, PermissionOptionId, PermissionOptionKind, Plan, PlanEntryStatus,
+    PromptRequest, PromptResponse, RequestId, RequestPermissionOutcome, RequestPermissionRequest,
+    RequestPermissionResponse, Response, SelectedPermissionOutcome, SessionConfigId,
+    SessionConfigKind, SessionConfigOption, SessionConfigOptionCategory, SessionConfigOptionValue,
+    SessionConfigSelectOptions, SessionId, SessionModeId, SessionNotification, SessionUpdate,
+    SetSessionConfigOptionRequest, SetSessionConfigOptionResponse, SetSessionModeRequest,
+    StopReason, TextContent, ToolCall, ToolCallContent, ToolCallStatus, ToolCallUpdate, ToolKind,
+};
+use arc_swap::ArcSwapOption;
+use color_eyre::Result;
+use color_eyre::eyre::{Context, bail};
+use maki_agent::permissions::{PermissionAnswer, PermissionManager, TaggedAnswer};
+use maki_agent::{
+    AgentEvent, AgentInput, AgentMode, CancelToken, DoneReason, Envelope, EventSender, RunTotals,
+    TextOutput, ToolDoneEvent, ToolOutput, ToolStartEvent,
+};
+use maki_config::ToolKey;
+use maki_providers::models_cache::ModelList;
+use maki_providers::provider::ProviderStatus;
+use maki_providers::{ContentBlock as MsgContentBlock, TokenUsage};
+use serde::Serialize;
+use serde_json::{Value, json};
+use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader, Lines};
+use tokio::process::{Child, Command};
+use tokio::sync::Notify;
+use tokio::sync::mpsc::{Receiver, UnboundedReceiver, UnboundedSender};
+use tokio::time::sleep;
+use tokio_util::task::AbortOnDropHandle;
+use tracing::{debug, info, warn};
+
+use super::agent_loop::LoopEnds;
+use super::run_cancels::RunCancels;
+use super::shared_queue::{self, QueueReceiver, QueueRun};
+
+const JSONRPC_VERSION: &str = "2.0";
+const CLIENT_NAME: &str = "maki";
+const METHOD_INITIALIZE: &str = "initialize";
+const METHOD_SESSION_NEW: &str = "session/new";
+const METHOD_SESSION_PROMPT: &str = "session/prompt";
+const METHOD_SESSION_CANCEL: &str = "session/cancel";
+const METHOD_SESSION_UPDATE: &str = "session/update";
+const METHOD_SESSION_SET_MODE: &str = "session/set_mode";
+const METHOD_SESSION_SET_CONFIG: &str = "session/set_config_option";
+const METHOD_REQUEST_PERMISSION: &str = "session/request_permission";
+const MODEL_CONFIG_ID: &str = "model";
+pub(crate) const ACP_PROVIDER_SLUG: &str = "acp";
+const ACP_LABEL_PREFIX: &str = "acp:";
+const WRAPPER_RUNNERS: &[&str] = &["npx", "bunx", "uvx", "pnpx", "node", "python", "python3"];
+const STDERR_TAIL_LIMIT: usize = 16;
+const CANCEL_GRACE: Duration = Duration::from_secs(5);
+const COMPACT_UNSUPPORTED_NOTICE: &str = "External ACP agent manages its own context compaction.";
+const REFUSAL_ERROR: &str = "ACP agent refused to continue this turn.";
+const CANCEL_TIMEOUT_NOTICE: &str = "ACP agent did not acknowledge cancellation in time.";
+const DEFAULT_TOOL_NAME: &str = "tool";
+const READ_TOOL_NAME: &str = "read";
+const LIST_TOOL_NAME: &str = "list";
+const FALLBACK_SCOPE_LABEL: &str = "action";
+const READ_TOOL_ALIASES: &[&str] = &["read", "read_file", "view_file", "read_text_file"];
+const LIST_TOOL_ALIASES: &[&str] = &["list", "list_dir", "list_directory", "ls"];
+const READ_TITLE_PREFIXES: &[&str] = &["File ", "Read "];
+const RAW_INPUT_PATH_KEYS: &[&str] = &["path", "file_path", "TargetFile", "AbsolutePath"];
+const SHOWING_LINES_PREFIX: &str = "Showing lines ";
+const PLAN_MODES: &[&str] = &["plan"];
+const YOLO_MODES: &[&str] = &[
+    "bypasspermissions",
+    "bypass-permissions",
+    "bypass_permissions",
+    "yolo",
+    "dontask",
+    "dont-ask",
+    "auto",
+];
+const BUILD_MODES: &[&str] = &["build", "code", "default"];
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AcpAgentConfig {
+    pub program: String,
+    pub args: Vec<String>,
+    pub model: Option<String>,
+}
+
+#[derive(Debug)]
+pub(crate) enum AcpCommand {
+    SetModel(String),
+}
+
+#[derive(Clone)]
+pub(crate) struct AcpModelBridge {
+    pub(crate) available: Arc<ArcSwapOption<ModelList>>,
+    pub(crate) current: Arc<ArcSwapOption<String>>,
+    pub(crate) changed: Arc<Notify>,
+}
+
+impl AcpModelBridge {
+    pub(crate) fn new(available: Arc<ArcSwapOption<ModelList>>, changed: Arc<Notify>) -> Self {
+        available.store(Some(Arc::new(ModelList {
+            specs: Vec::new(),
+            providers: HashMap::new(),
+            loading: true,
+        })));
+        Self {
+            available,
+            current: Arc::new(ArcSwapOption::empty()),
+            changed,
+        }
+    }
+
+    fn publish(&self, current: Option<String>, values: Vec<String>) {
+        let specs = values
+            .into_iter()
+            .map(|id| format!("{ACP_PROVIDER_SLUG}/{id}"))
+            .collect();
+        let mut providers = HashMap::new();
+        providers.insert(ACP_PROVIDER_SLUG.to_owned(), ProviderStatus::Live);
+        self.available.store(Some(Arc::new(ModelList {
+            specs,
+            providers,
+            loading: false,
+        })));
+        if let Some(current) = current {
+            self.current.store(Some(Arc::new(current)));
+        }
+        self.changed.notify_one();
+    }
+}
+
+impl AcpAgentConfig {
+    pub fn parse(command: &str, model: Option<String>) -> Result<Self> {
+        let mut parts = shell_words::split(command).context("parse --acp-agent command")?;
+        if parts.is_empty() {
+            bail!("--acp-agent command cannot be empty");
+        }
+        let program = parts.remove(0);
+        Ok(Self {
+            program,
+            args: parts,
+            model,
+        })
+    }
+
+    pub fn display_id(&self) -> String {
+        let base = Path::new(&self.program)
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or(&self.program);
+        let agent_name = if WRAPPER_RUNNERS.contains(&base) {
+            self.args
+                .iter()
+                .find(|arg| !arg.starts_with('-'))
+                .map(|arg| arg.rsplit('/').next().unwrap_or(arg.as_str()))
+                .unwrap_or(base)
+        } else {
+            base
+        };
+        match &self.model {
+            Some(model) => format!("{ACP_LABEL_PREFIX}{agent_name}/{model}"),
+            None => format!("{ACP_LABEL_PREFIX}{agent_name}"),
+        }
+    }
+}
+
+pub(super) struct AcpIo {
+    pub stdin: Box<dyn AsyncWrite + Send + Unpin>,
+    pub stdout: Box<dyn AsyncRead + Send + Unpin>,
+    pub stderr: Box<dyn AsyncRead + Send + Unpin>,
+    pub process: Option<Child>,
+}
+
+type Spawner = Box<dyn Fn(&AcpAgentConfig) -> io::Result<AcpIo> + Send + Sync>;
+
+fn spawn_process(config: &AcpAgentConfig) -> io::Result<AcpIo> {
+    let mut child = Command::new(&config.program)
+        .args(&config.args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()?;
+    let stdin = child
+        .stdin
+        .take()
+        .ok_or_else(|| io::Error::other("ACP child stdin was not piped"))?;
+    let stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| io::Error::other("ACP child stdout was not piped"))?;
+    let stderr = child
+        .stderr
+        .take()
+        .ok_or_else(|| io::Error::other("ACP child stderr was not piped"))?;
+    Ok(AcpIo {
+        stdin: Box::new(stdin),
+        stdout: Box::new(stdout),
+        stderr: Box::new(stderr),
+        process: Some(child),
+    })
+}
+
+struct AcpToolState {
+    name: Arc<str>,
+    kind: ToolKind,
+    title: String,
+    location_path: Option<PathBuf>,
+    raw_input: Option<Value>,
+    started: bool,
+    finished: bool,
+    output_text: String,
+    diff: Option<Diff>,
+}
+
+impl AcpToolState {
+    fn is_read_file(&self) -> bool {
+        self.name.as_ref() == READ_TOOL_NAME
+    }
+
+    fn read_path(&self) -> String {
+        if let Some(ref path) = self.location_path {
+            return path.to_string_lossy().into_owned();
+        }
+        if let Some(obj) = self.raw_input.as_ref().and_then(Value::as_object) {
+            for key in RAW_INPUT_PATH_KEYS {
+                if let Some(path) = obj.get(*key).and_then(Value::as_str)
+                    && !path.is_empty()
+                {
+                    return path.to_owned();
+                }
+            }
+        }
+        self.title.clone()
+    }
+}
+
+struct PendingPermission {
+    rpc_id: RequestId,
+    options: Vec<PermissionOption>,
+}
+
+struct AcpSession {
+    stdin: Box<dyn AsyncWrite + Send + Unpin>,
+    stdout: Lines<BufReader<Box<dyn AsyncRead + Send + Unpin>>>,
+    stderr_tail: Arc<Mutex<VecDeque<String>>>,
+    _stderr_task: AbortOnDropHandle<()>,
+    _process: Option<Child>,
+    session_id: SessionId,
+    available_modes: Vec<String>,
+    current_mode: Option<String>,
+    model_config_id: Option<SessionConfigId>,
+    models: Option<AcpModelBridge>,
+    next_id: i64,
+    tools: HashMap<String, AcpToolState>,
+    last_plan: Option<String>,
+    context_size: u32,
+    context_window: u32,
+    cost: Option<f64>,
+    turns: u32,
+}
+
+impl AcpSession {
+    async fn connect(
+        io: AcpIo,
+        config: &AcpAgentConfig,
+        cwd: PathBuf,
+        models: Option<AcpModelBridge>,
+    ) -> Result<Self> {
+        let stderr_tail = Arc::new(Mutex::new(VecDeque::with_capacity(STDERR_TAIL_LIMIT)));
+        let tail_ref = Arc::clone(&stderr_tail);
+        let mut stderr_lines = BufReader::new(io.stderr).lines();
+        let stderr_task = AbortOnDropHandle::new(tokio::spawn(async move {
+            while let Ok(Some(line)) = stderr_lines.next_line().await {
+                debug!(target: "maki_acp_client", line = %line, "acp agent stderr");
+                let mut guard = tail_ref.lock().unwrap_or_else(|e| e.into_inner());
+                if guard.len() == STDERR_TAIL_LIMIT {
+                    guard.pop_front();
+                }
+                guard.push_back(line);
+            }
+        }));
+
+        let mut session = Self {
+            stdin: io.stdin,
+            stdout: BufReader::new(io.stdout).lines(),
+            stderr_tail,
+            _stderr_task: stderr_task,
+            _process: io.process,
+            session_id: SessionId::from(String::new()),
+            available_modes: Vec::new(),
+            current_mode: None,
+            model_config_id: None,
+            models,
+            next_id: 1,
+            tools: HashMap::new(),
+            last_plan: None,
+            context_size: 0,
+            context_window: 0,
+            cost: None,
+            turns: 0,
+        };
+
+        let init_req = InitializeRequest::new(ProtocolVersion::V1)
+            .client_capabilities(ClientCapabilities::default())
+            .client_info(Implementation::new(CLIENT_NAME, env!("CARGO_PKG_VERSION")));
+        let init_result = session
+            .call_simple(METHOD_INITIALIZE, &init_req)
+            .await
+            .context("ACP initialize failed")?;
+        info!(
+            agent = ?init_result.get("agentInfo"),
+            "ACP client initialized"
+        );
+
+        let new_req = NewSessionRequest::new(cwd);
+        let new_value = session
+            .call_simple(METHOD_SESSION_NEW, &new_req)
+            .await
+            .context("ACP session/new failed")?;
+        let new_resp: NewSessionResponse =
+            serde_json::from_value(new_value).context("decode ACP session/new response")?;
+        session.session_id = new_resp.session_id;
+
+        if let Some(modes) = new_resp.modes {
+            session.current_mode = Some(modes.current_mode_id.0.to_string());
+            session.available_modes = modes
+                .available_modes
+                .into_iter()
+                .map(|m| m.id.0.to_string())
+                .collect();
+        }
+
+        if let Some(ref config_options) = new_resp.config_options {
+            session.apply_config_options(config_options);
+        } else if let Some(ref bridge) = session.models {
+            bridge.publish(None, Vec::new());
+        }
+
+        if let Some(ref wanted_model) = config.model
+            && let Err(err) = session.set_model(wanted_model).await
+        {
+            warn!(error = %err, model = %wanted_model, "ACP agent rejected model selection");
+        }
+
+        Ok(session)
+    }
+
+    fn apply_config_options(&mut self, options: &[SessionConfigOption]) {
+        let Some((config_id, current, values)) = extract_model_options(options) else {
+            return;
+        };
+        self.model_config_id = Some(config_id);
+        if let Some(ref bridge) = self.models {
+            bridge.publish(Some(current), values);
+        }
+    }
+
+    async fn set_model(&mut self, wanted_model: &str) -> Result<()> {
+        let config_id = self
+            .model_config_id
+            .clone()
+            .unwrap_or_else(|| SessionConfigId::from(MODEL_CONFIG_ID));
+        let set_req = SetSessionConfigOptionRequest::new(
+            self.session_id.clone(),
+            config_id,
+            SessionConfigOptionValue::from(wanted_model),
+        );
+        let value = self
+            .call_simple(METHOD_SESSION_SET_CONFIG, &set_req)
+            .await?;
+        if let Ok(resp) = serde_json::from_value::<SetSessionConfigOptionResponse>(value)
+            && !resp.config_options.is_empty()
+        {
+            self.apply_config_options(&resp.config_options);
+        } else if let Some(ref bridge) = self.models {
+            bridge
+                .current
+                .store(Some(Arc::new(wanted_model.to_owned())));
+            bridge.changed.notify_one();
+        }
+        Ok(())
+    }
+
+    fn alloc_id(&mut self) -> i64 {
+        let id = self.next_id;
+        self.next_id += 1;
+        id
+    }
+
+    async fn write_json(&mut self, value: &Value) -> io::Result<()> {
+        let mut line = serde_json::to_string(value).map_err(io::Error::other)?;
+        line.push('\n');
+        self.stdin.write_all(line.as_bytes()).await?;
+        self.stdin.flush().await
+    }
+
+    async fn send_request(&mut self, id: i64, method: &str, params: &impl Serialize) -> Result<()> {
+        let params_value = serde_json::to_value(params)?;
+        let msg = json!({
+            "jsonrpc": JSONRPC_VERSION,
+            "id": id,
+            "method": method,
+            "params": params_value,
+        });
+        self.write_json(&msg)
+            .await
+            .with_context(|| format!("send ACP request `{method}`"))
+    }
+
+    async fn send_notification(&mut self, method: &str, params: &impl Serialize) -> Result<()> {
+        let params_value = serde_json::to_value(params)?;
+        let msg = json!({
+            "jsonrpc": JSONRPC_VERSION,
+            "method": method,
+            "params": params_value,
+        });
+        self.write_json(&msg)
+            .await
+            .with_context(|| format!("send ACP notification `{method}`"))
+    }
+
+    async fn send_response(&mut self, response: Response<Value>) -> io::Result<()> {
+        let mut value = serde_json::to_value(&response).map_err(io::Error::other)?;
+        if let Value::Object(ref mut map) = value {
+            map.insert("jsonrpc".into(), Value::String(JSONRPC_VERSION.into()));
+        }
+        self.write_json(&value).await
+    }
+
+    async fn send_method_not_found(&mut self, id: RequestId, method: &str) -> io::Result<()> {
+        let err = AcpError::new(
+            i32::from(ErrorCode::MethodNotFound),
+            format!("method not supported by maki ACP client: {method}"),
+        );
+        self.send_response(Response::new(id, Err(err))).await
+    }
+
+    async fn call_simple(&mut self, method: &str, params: &impl Serialize) -> Result<Value> {
+        let id = self.alloc_id();
+        self.send_request(id, method, params).await?;
+        loop {
+            let line = self.read_line().await?;
+            let Some(msg) = parse_json_line(&line) else {
+                continue;
+            };
+            if let Some(req_id) = incoming_request_id(&msg)
+                && let Some(req_method) = msg.get("method").and_then(Value::as_str)
+            {
+                let _ = self.send_method_not_found(req_id, req_method).await;
+                continue;
+            }
+            if matches_response_id(&msg, id) {
+                return extract_rpc_result(msg, method);
+            }
+        }
+    }
+
+    async fn read_line(&mut self) -> Result<String> {
+        match self.stdout.next_line().await {
+            Ok(Some(line)) => Ok(line),
+            Ok(None) => bail!("{}", self.format_exit_error("ACP agent closed stdout")),
+            Err(err) => bail!(
+                "{}",
+                self.format_exit_error(&format!("reading ACP stdout failed: {err}"))
+            ),
+        }
+    }
+
+    fn format_exit_error(&self, headline: &str) -> String {
+        let tail = self.stderr_tail.lock().unwrap_or_else(|e| e.into_inner());
+        if tail.is_empty() {
+            return headline.to_owned();
+        }
+        let joined: Vec<&str> = tail.iter().map(String::as_str).collect();
+        format!("{headline}\n\n{}", joined.join("\n"))
+    }
+
+    async fn sync_mode(&mut self, mode: &AgentMode, yolo: bool) {
+        if self.available_modes.is_empty() {
+            return;
+        }
+        let Some(target) = select_mode_target(&self.available_modes, mode, yolo) else {
+            return;
+        };
+        if self.current_mode.as_deref() == Some(target.as_str()) {
+            return;
+        }
+        let req = SetSessionModeRequest::new(
+            self.session_id.clone(),
+            SessionModeId::from(target.clone()),
+        );
+        match self.call_simple(METHOD_SESSION_SET_MODE, &req).await {
+            Ok(_) => self.current_mode = Some(target),
+            Err(err) => warn!(error = %err, mode = %target, "failed to sync ACP session mode"),
+        }
+    }
+
+    fn handle_session_update(&mut self, update: SessionUpdate, event_tx: &EventSender) {
+        match update {
+            SessionUpdate::AgentMessageChunk(chunk) => {
+                if let Some(text) = content_block_text(&chunk.content) {
+                    let _ = event_tx.send(AgentEvent::TextDelta { text });
+                }
+            }
+            SessionUpdate::AgentThoughtChunk(chunk) => {
+                if let Some(text) = content_block_text(&chunk.content) {
+                    let _ = event_tx.send(AgentEvent::ThinkingDelta { text });
+                }
+            }
+            SessionUpdate::ToolCall(tc) => self.handle_tool_call(tc, event_tx),
+            SessionUpdate::ToolCallUpdate(update) => self.handle_tool_call_update(update, event_tx),
+            SessionUpdate::Plan(plan) => self.handle_plan(plan, event_tx),
+            SessionUpdate::UsageUpdate(usage) => {
+                self.context_size = usage.used.min(u32::MAX as u64) as u32;
+                self.context_window = usage.size.min(u32::MAX as u64) as u32;
+                if let Some(cost) = usage.cost {
+                    self.cost = Some(cost.amount);
+                }
+            }
+            SessionUpdate::CurrentModeUpdate(mode) => {
+                let id = mode.current_mode_id.0.to_string();
+                let changed = self.current_mode.as_deref() != Some(id.as_str());
+                self.current_mode = Some(id.clone());
+                if changed {
+                    let _ = event_tx.send(AgentEvent::Notice {
+                        text: format!("ACP mode: {id}"),
+                    });
+                }
+            }
+            SessionUpdate::ConfigOptionUpdate(update) => {
+                self.apply_config_options(&update.config_options);
+            }
+            _ => {}
+        }
+    }
+
+    fn handle_tool_call(&mut self, tc: ToolCall, event_tx: &EventSender) {
+        let id = tc.tool_call_id.0.to_string();
+        let name: Arc<str> = resolve_tool_name(tc.name.as_deref(), tc.kind);
+        let title = clean_tool_title(&tc.title, &name);
+        let location_path = tc.locations.first().map(|loc| loc.path.clone());
+        let state = self
+            .tools
+            .entry(id.clone())
+            .or_insert_with(|| AcpToolState {
+                name: Arc::clone(&name),
+                kind: tc.kind,
+                title: title.clone(),
+                location_path: location_path.clone(),
+                raw_input: tc.raw_input.clone(),
+                started: false,
+                finished: false,
+                output_text: String::new(),
+                diff: None,
+            });
+        state.name = name;
+        state.kind = tc.kind;
+        state.title = title;
+        if location_path.is_some() {
+            state.location_path = location_path;
+        }
+        if tc.raw_input.is_some() {
+            state.raw_input = tc.raw_input;
+        }
+        apply_tool_contents(state, &tc.content);
+
+        if !state.started {
+            emit_tool_start(&id, state, event_tx);
+            state.started = true;
+        }
+
+        match tc.status {
+            ToolCallStatus::Completed | ToolCallStatus::Failed => {
+                if !state.finished {
+                    emit_tool_done(
+                        &id,
+                        state,
+                        tc.status == ToolCallStatus::Failed,
+                        tc.raw_output.as_ref(),
+                        event_tx,
+                    );
+                    state.finished = true;
+                }
+            }
+            _ => {
+                if !state.output_text.is_empty() && !state.is_read_file() {
+                    let _ = event_tx.send(AgentEvent::ToolOutput {
+                        id,
+                        content: state.output_text.clone(),
+                    });
+                }
+            }
+        }
+    }
+
+    fn handle_tool_call_update(&mut self, update: ToolCallUpdate, event_tx: &EventSender) {
+        let id = update.tool_call_id.0.to_string();
+        let fields = update.fields;
+        let state = self.tools.entry(id.clone()).or_insert_with(|| {
+            let kind = fields.kind.unwrap_or_default();
+            let name = resolve_tool_name(fields.name.as_deref(), kind);
+            let title = clean_tool_title(fields.title.as_deref().unwrap_or(""), &name);
+            let location_path = fields
+                .locations
+                .as_ref()
+                .and_then(|locs| locs.first())
+                .map(|loc| loc.path.clone());
+            AcpToolState {
+                name,
+                kind,
+                title,
+                location_path,
+                raw_input: fields.raw_input.clone(),
+                started: false,
+                finished: false,
+                output_text: String::new(),
+                diff: None,
+            }
+        });
+
+        let mut header_changed = false;
+        if let Some(kind) = fields.kind {
+            state.kind = kind;
+        }
+        if fields.name.as_deref().is_some_and(|n| !n.is_empty()) {
+            let next_name = resolve_tool_name(fields.name.as_deref(), state.kind);
+            if next_name != state.name {
+                state.name = next_name;
+                header_changed = true;
+            }
+        } else if let Some(kind) = fields.kind
+            && state.name.as_ref() == DEFAULT_TOOL_NAME
+        {
+            state.name = Arc::from(tool_kind_label(kind));
+            header_changed = true;
+        }
+        if let Some(raw_title) = fields.title {
+            let title = clean_tool_title(&raw_title, &state.name);
+            if !title.is_empty() && title != state.title {
+                state.title = title;
+                header_changed = true;
+            }
+        }
+        if let Some(loc) = fields.locations.as_ref().and_then(|locs| locs.first()) {
+            state.location_path = Some(loc.path.clone());
+        }
+        if let Some(raw_input) = fields.raw_input {
+            state.raw_input = Some(raw_input);
+            header_changed = true;
+        }
+        if let Some(contents) = fields.content {
+            apply_tool_contents(state, &contents);
+        }
+
+        if !state.started || (header_changed && !state.finished) {
+            emit_tool_start(&id, state, event_tx);
+            state.started = true;
+        }
+
+        match fields.status {
+            Some(ToolCallStatus::Completed | ToolCallStatus::Failed) => {
+                if !state.finished {
+                    emit_tool_done(
+                        &id,
+                        state,
+                        fields.status == Some(ToolCallStatus::Failed),
+                        fields.raw_output.as_ref(),
+                        event_tx,
+                    );
+                    state.finished = true;
+                }
+            }
+            _ => {
+                if !state.output_text.is_empty() && !state.finished && !state.is_read_file() {
+                    let _ = event_tx.send(AgentEvent::ToolOutput {
+                        id,
+                        content: state.output_text.clone(),
+                    });
+                }
+            }
+        }
+    }
+
+    fn handle_plan(&mut self, plan: Plan, event_tx: &EventSender) {
+        if plan.entries.is_empty() {
+            return;
+        }
+        let lines: Vec<String> = plan
+            .entries
+            .iter()
+            .map(|entry| {
+                let marker = match entry.status {
+                    PlanEntryStatus::Completed => "[✓]",
+                    PlanEntryStatus::InProgress => "[•]",
+                    _ => "[ ]",
+                };
+                format!("{marker} {}", entry.content)
+            })
+            .collect();
+        let text = format!("Plan:\n{}", lines.join("\n"));
+        if self.last_plan.as_deref() == Some(text.as_str()) {
+            return;
+        }
+        self.last_plan = Some(text.clone());
+        let _ = event_tx.send(AgentEvent::Notice { text });
+    }
+}
+
+pub(super) struct AcpLoop {
+    config: AcpAgentConfig,
+    spawner: Spawner,
+    cwd: PathBuf,
+    agent_tx: UnboundedSender<Envelope>,
+    answer_rx: UnboundedReceiver<String>,
+    cmd_rx: UnboundedReceiver<AcpCommand>,
+    models: Option<AcpModelBridge>,
+    permissions: Arc<PermissionManager>,
+    queue: Arc<QueueReceiver>,
+    notify_rx: Receiver<()>,
+    cancels: Arc<RunCancels>,
+    session: Option<AcpSession>,
+    next_perm_id: u64,
+}
+
+impl AcpLoop {
+    pub(super) fn new(
+        config: AcpAgentConfig,
+        ends: LoopEnds,
+        cmd_rx: UnboundedReceiver<AcpCommand>,
+        models: Option<AcpModelBridge>,
+        permissions: Arc<PermissionManager>,
+    ) -> Self {
+        let cwd = env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+        Self::with_spawner(
+            config,
+            ends,
+            cmd_rx,
+            models,
+            permissions,
+            cwd,
+            Box::new(spawn_process),
+        )
+    }
+
+    fn with_spawner(
+        config: AcpAgentConfig,
+        ends: LoopEnds,
+        cmd_rx: UnboundedReceiver<AcpCommand>,
+        models: Option<AcpModelBridge>,
+        permissions: Arc<PermissionManager>,
+        cwd: PathBuf,
+        spawner: Spawner,
+    ) -> Self {
+        Self {
+            config,
+            spawner,
+            cwd,
+            agent_tx: ends.agent_tx,
+            answer_rx: ends.answer_rx,
+            cmd_rx,
+            models,
+            permissions,
+            queue: ends.queue,
+            notify_rx: ends.notify_rx,
+            cancels: ends.cancels,
+            session: None,
+            next_perm_id: 1,
+        }
+    }
+
+    pub(super) async fn run(mut self) {
+        let teardown = self.cancels.teardown().clone();
+        if teardown.race(self.ensure_connected()).await.is_err() {
+            return;
+        }
+
+        let mut cmd_open = true;
+        loop {
+            tokio::select! {
+                biased;
+
+                cmd = self.cmd_rx.recv(), if cmd_open => {
+                    match cmd {
+                        Some(cmd) => self.handle_command(cmd).await,
+                        None => cmd_open = false,
+                    }
+                }
+
+                notified = self.notify_rx.recv() => {
+                    if notified.is_none() {
+                        break;
+                    }
+                    self.drain_commands().await;
+                    let mut last_run_id = None;
+                    while let Some(mut run) = self.queue.pop_run() {
+                        let Some(run_id) = run.drop_cancelled(self.cancels.min_run_id()) else {
+                            continue;
+                        };
+                        last_run_id = Some(run_id);
+                        self.process_run(run, run_id).await;
+                        self.drain_commands().await;
+                    }
+                    if let Some(run_id) = last_run_id {
+                        let event_tx = EventSender::new(self.agent_tx.clone(), run_id);
+                        self.queue
+                            .publish_if_empty(|| event_tx.try_send(AgentEvent::QueueDrained));
+                    }
+                }
+            }
+        }
+    }
+
+    async fn drain_commands(&mut self) {
+        while let Ok(cmd) = self.cmd_rx.try_recv() {
+            self.handle_command(cmd).await;
+        }
+    }
+
+    async fn handle_command(&mut self, cmd: AcpCommand) {
+        match cmd {
+            AcpCommand::SetModel(model_id) => {
+                self.config.model = Some(model_id.clone());
+                if let Some(session) = self.session.as_mut()
+                    && let Err(err) = session.set_model(&model_id).await
+                {
+                    warn!(error = %err, model = %model_id, "ACP model switch failed");
+                }
+            }
+        }
+    }
+
+    async fn ensure_connected(&mut self) -> Result<()> {
+        if self.session.is_some() {
+            return Ok(());
+        }
+        let io = (self.spawner)(&self.config)
+            .with_context(|| format!("failed to spawn ACP agent `{}`", self.config.program))?;
+        let session =
+            AcpSession::connect(io, &self.config, self.cwd.clone(), self.models.clone()).await?;
+        self.session = Some(session);
+        Ok(())
+    }
+
+    async fn process_run(&mut self, run: QueueRun, run_id: u64) {
+        let live = self.cancels.start(run_id);
+        let event_tx = EventSender::new(self.agent_tx.clone(), run_id);
+        let result = match run {
+            QueueRun::Compact(_) => {
+                let _ = event_tx.send(AgentEvent::Notice {
+                    text: COMPACT_UNSUPPORTED_NOTICE.into(),
+                });
+                let _ = event_tx.send(self.done_event(DoneReason::Compact));
+                Ok(())
+            }
+            QueueRun::Messages(messages) => {
+                let inputs = messages
+                    .into_iter()
+                    .map(|queued| {
+                        if !queued.displayed {
+                            let _ = event_tx.send(AgentEvent::QueueItemConsumed {
+                                text: queued.text,
+                                images: queued.input.images.clone(),
+                            });
+                        }
+                        queued.input
+                    })
+                    .collect();
+                match shared_queue::merge_inputs(inputs) {
+                    Some(input) => self.run_prompt(input, &event_tx, live.token()).await,
+                    None => Ok(()),
+                }
+            }
+        };
+
+        if let Err(err) = result {
+            let _ = event_tx.send(AgentEvent::Error {
+                message: format!("{err:#}"),
+                auth: false,
+                totals: RunTotals::default(),
+            });
+        }
+    }
+
+    fn done_event(&self, reason: DoneReason) -> AgentEvent {
+        let (context_size, context_window, cost, num_turns) = match &self.session {
+            Some(s) => (s.context_size, s.context_window, s.cost, s.turns),
+            None => (0, 0, None, 0),
+        };
+        AgentEvent::Done {
+            usage: TokenUsage::default(),
+            cost,
+            list_cost: None,
+            context_size,
+            context_window,
+            num_turns,
+            reason,
+        }
+    }
+
+    async fn run_prompt(
+        &mut self,
+        input: AgentInput,
+        event_tx: &EventSender,
+        cancel: &CancelToken,
+    ) -> Result<()> {
+        while self.answer_rx.try_recv().is_ok() {}
+        self.ensure_connected().await?;
+
+        let Some(session) = self.session.as_mut() else {
+            bail!("ACP session unavailable");
+        };
+
+        session
+            .sync_mode(&input.mode, self.permissions.is_yolo())
+            .await;
+
+        let blocks = build_prompt_blocks(&input);
+        if blocks.is_empty() {
+            let _ = event_tx.send(self.done_event(DoneReason::EndTurn));
+            return Ok(());
+        }
+
+        let prompt_id = session.alloc_id();
+        let req = PromptRequest::new(session.session_id.clone(), blocks);
+        if let Err(err) = session
+            .send_request(prompt_id, METHOD_SESSION_PROMPT, &req)
+            .await
+        {
+            self.session = None;
+            return Err(err);
+        }
+
+        let mut pending_permissions: HashMap<String, PendingPermission> = HashMap::new();
+        let mut cancel_sent = false;
+        let cancel_deadline = sleep(CANCEL_GRACE);
+        tokio::pin!(cancel_deadline);
+
+        let outcome = loop {
+            let Some(session) = self.session.as_mut() else {
+                break Err(color_eyre::eyre::eyre!("ACP session disconnected"));
+            };
+
+            tokio::select! {
+                biased;
+
+                () = cancel.cancelled(), if !cancel_sent => {
+                    cancel_sent = true;
+                    cancel_deadline.as_mut().reset(tokio::time::Instant::now() + CANCEL_GRACE);
+                    let notif = CancelNotification::new(session.session_id.clone());
+                    let _ = session.send_notification(METHOD_SESSION_CANCEL, &notif).await;
+                    for (_, pending) in pending_permissions.drain() {
+                        let resp = RequestPermissionResponse::new(RequestPermissionOutcome::Cancelled);
+                        if let Ok(val) = serde_json::to_value(resp) {
+                            let _ = session.send_response(Response::new(pending.rpc_id, Ok(val))).await;
+                        }
+                    }
+                }
+
+                () = &mut cancel_deadline, if cancel_sent => {
+                    let _ = event_tx.send(AgentEvent::Notice {
+                        text: CANCEL_TIMEOUT_NOTICE.into(),
+                    });
+                    break Ok(DoneReason::Cancelled);
+                }
+
+                answer = self.answer_rx.recv(), if !pending_permissions.is_empty() => {
+                    let Some(raw) = answer else {
+                        break Ok(DoneReason::Cancelled);
+                    };
+                    let Some(tagged) = TaggedAnswer::decode(&raw) else {
+                        continue;
+                    };
+                    let Some(pending) = pending_permissions.remove(&tagged.request_id) else {
+                        continue;
+                    };
+                    let perm_outcome = answer_to_outcome(&tagged.answer, &pending.options);
+                    let resp = RequestPermissionResponse::new(perm_outcome);
+                    if let Ok(val) = serde_json::to_value(resp)
+                        && let Err(err) = session.send_response(Response::new(pending.rpc_id, Ok(val))).await
+                    {
+                        break Err(err.into());
+                    }
+                }
+
+                line_res = session.read_line() => {
+                    let line = match line_res {
+                        Ok(line) => line,
+                        Err(err) => {
+                            self.session = None;
+                            break Err(err);
+                        }
+                    };
+                    let Some(msg) = parse_json_line(&line) else {
+                        continue;
+                    };
+
+                    if matches_response_id(&msg, prompt_id) {
+                        match extract_rpc_result(msg, METHOD_SESSION_PROMPT) {
+                            Ok(val) => {
+                                let resp: PromptResponse = serde_json::from_value(val)
+                                    .context("decode ACP session/prompt response")?;
+                                session.turns += 1;
+                                break match resp.stop_reason {
+                                    StopReason::Cancelled => Ok(DoneReason::Cancelled),
+                                    StopReason::MaxTokens => Ok(DoneReason::MaxTokens),
+                                    StopReason::MaxTurnRequests => Ok(DoneReason::MaxTurns),
+                                    StopReason::Refusal => {
+                                        Err(color_eyre::eyre::eyre!(REFUSAL_ERROR))
+                                    }
+                                    _ => Ok(DoneReason::EndTurn),
+                                };
+                            }
+                            Err(err) => break Err(err),
+                        }
+                    }
+
+                    if let Some(method) = msg.get("method").and_then(Value::as_str) {
+                        if let Some(rpc_id) = incoming_request_id(&msg) {
+                            if method == METHOD_REQUEST_PERMISSION {
+                                let params = msg.get("params").cloned().unwrap_or(Value::Null);
+                                match serde_json::from_value::<RequestPermissionRequest>(params) {
+                                    Ok(perm_req) => {
+                                        if self.permissions.is_yolo() {
+                                            let perm_outcome = pick_option_by_kinds(
+                                                &perm_req.options,
+                                                &[
+                                                    PermissionOptionKind::AllowOnce,
+                                                    PermissionOptionKind::AllowAlways,
+                                                ],
+                                            );
+                                            let resp = RequestPermissionResponse::new(perm_outcome);
+                                            if let Ok(val) = serde_json::to_value(resp) {
+                                                let _ = session
+                                                    .send_response(Response::new(rpc_id, Ok(val)))
+                                                    .await;
+                                            }
+                                        } else {
+                                            let ui_req_id = format!("acp-perm-{}", self.next_perm_id);
+                                            self.next_perm_id += 1;
+                                            let (tool, scopes, reason) =
+                                                permission_prompt_fields(&perm_req);
+                                            pending_permissions.insert(
+                                                ui_req_id.clone(),
+                                                PendingPermission {
+                                                    rpc_id,
+                                                    options: perm_req.options,
+                                                },
+                                            );
+                                            let _ = event_tx.send(AgentEvent::PermissionRequest {
+                                                id: ui_req_id,
+                                                tool,
+                                                scopes,
+                                                reason,
+                                            });
+                                        }
+                                    }
+                                    Err(err) => {
+                                        warn!(error = %err, "failed to decode ACP permission request");
+                                        let resp = RequestPermissionResponse::new(
+                                            RequestPermissionOutcome::Cancelled,
+                                        );
+                                        if let Ok(val) = serde_json::to_value(resp) {
+                                            let _ = session
+                                                .send_response(Response::new(rpc_id, Ok(val)))
+                                                .await;
+                                        }
+                                    }
+                                }
+                            } else {
+                                let _ = session.send_method_not_found(rpc_id, method).await;
+                            }
+                        } else if method == METHOD_SESSION_UPDATE {
+                            let params = msg.get("params").cloned().unwrap_or(Value::Null);
+                            match serde_json::from_value::<SessionNotification>(params) {
+                                Ok(notif) => session.handle_session_update(notif.update, event_tx),
+                                Err(err) => {
+                                    debug!(error = %err, "ignored unparseable ACP session/update");
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        };
+
+        if let Some(session) = self.session.as_mut() {
+            for (_, pending) in pending_permissions.drain() {
+                let resp = RequestPermissionResponse::new(RequestPermissionOutcome::Cancelled);
+                if let Ok(val) = serde_json::to_value(resp) {
+                    let _ = session
+                        .send_response(Response::new(pending.rpc_id, Ok(val)))
+                        .await;
+                }
+            }
+        }
+
+        match outcome {
+            Ok(reason) => {
+                let _ = event_tx.send(self.done_event(reason));
+                Ok(())
+            }
+            Err(err) => Err(err),
+        }
+    }
+}
+
+fn extract_model_options(
+    options: &[SessionConfigOption],
+) -> Option<(SessionConfigId, String, Vec<String>)> {
+    let opt = options.iter().find(|opt| {
+        opt.category == Some(SessionConfigOptionCategory::Model)
+            || opt.id.0.as_ref() == MODEL_CONFIG_ID
+    })?;
+    let SessionConfigKind::Select(select) = &opt.kind else {
+        return None;
+    };
+    let values = match &select.options {
+        SessionConfigSelectOptions::Ungrouped(items) => {
+            items.iter().map(|item| item.value.0.to_string()).collect()
+        }
+        SessionConfigSelectOptions::Grouped(groups) => groups
+            .iter()
+            .flat_map(|group| group.options.iter().map(|item| item.value.0.to_string()))
+            .collect(),
+        _ => Vec::new(),
+    };
+    Some((opt.id.clone(), select.current_value.0.to_string(), values))
+}
+
+fn parse_json_line(line: &str) -> Option<Value> {
+    let trimmed = line.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    match serde_json::from_str::<Value>(trimmed) {
+        Ok(val) => Some(val),
+        Err(err) => {
+            debug!(error = %err, line = %trimmed, "ignored non-JSON line from ACP agent");
+            None
+        }
+    }
+}
+
+fn incoming_request_id(msg: &Value) -> Option<RequestId> {
+    msg.get("id")
+        .and_then(|v| serde_json::from_value::<RequestId>(v.clone()).ok())
+}
+
+fn matches_response_id(msg: &Value, expected: i64) -> bool {
+    msg.get("method").is_none() && msg.get("id").and_then(Value::as_i64) == Some(expected)
+}
+
+fn extract_rpc_result(msg: Value, method: &str) -> Result<Value> {
+    if let Some(err) = msg.get("error") {
+        let code = err.get("code").and_then(Value::as_i64).unwrap_or(-32603);
+        let message = err
+            .get("message")
+            .and_then(Value::as_str)
+            .unwrap_or("unknown ACP error");
+        bail!("ACP `{method}` error ({code}): {message}");
+    }
+    Ok(msg.get("result").cloned().unwrap_or(Value::Null))
+}
+
+fn build_prompt_blocks(input: &AgentInput) -> Vec<ContentBlock> {
+    let mut blocks = Vec::new();
+    for msg in &input.preamble {
+        for block in &msg.content {
+            match block {
+                MsgContentBlock::Text { text } if !text.is_empty() => {
+                    blocks.push(ContentBlock::Text(TextContent::new(text.clone())));
+                }
+                MsgContentBlock::Image { source } => {
+                    blocks.push(ContentBlock::Image(ImageContent::new(
+                        source.data.as_ref(),
+                        source.media_type.mime(),
+                    )));
+                }
+                _ => {}
+            }
+        }
+    }
+    if !input.message.is_empty() || input.images.is_empty() {
+        blocks.push(ContentBlock::Text(TextContent::new(input.message.clone())));
+    }
+    for img in &input.images {
+        blocks.push(ContentBlock::Image(ImageContent::new(
+            img.data.as_ref(),
+            img.media_type.mime(),
+        )));
+    }
+    blocks
+}
+
+fn content_block_text(block: &ContentBlock) -> Option<String> {
+    match block {
+        ContentBlock::Text(t) => Some(t.text.clone()),
+        ContentBlock::ResourceLink(link) => Some(format!("[{}]({})", link.name, link.uri)),
+        _ => None,
+    }
+}
+
+fn resolve_tool_name(raw_name: Option<&str>, kind: ToolKind) -> Arc<str> {
+    let Some(name) = raw_name.filter(|n| !n.is_empty()) else {
+        return Arc::from(tool_kind_label(kind));
+    };
+    if READ_TOOL_ALIASES
+        .iter()
+        .any(|alias| name.eq_ignore_ascii_case(alias))
+    {
+        return Arc::from(READ_TOOL_NAME);
+    }
+    if LIST_TOOL_ALIASES
+        .iter()
+        .any(|alias| name.eq_ignore_ascii_case(alias))
+    {
+        return Arc::from(LIST_TOOL_NAME);
+    }
+    Arc::from(name)
+}
+
+fn clean_tool_title(title: &str, name: &str) -> String {
+    if title.is_empty() {
+        return name.to_owned();
+    }
+    if name == READ_TOOL_NAME {
+        for prefix in READ_TITLE_PREFIXES {
+            if let Some(rest) = title.strip_prefix(prefix)
+                && !rest.is_empty()
+            {
+                return rest.to_owned();
+            }
+        }
+    }
+    title.to_owned()
+}
+
+fn parse_showing_lines_header(line: &str) -> Option<(usize, usize)> {
+    let rest = line.strip_prefix(SHOWING_LINES_PREFIX)?;
+    let (range, total_str) = rest.split_once(" of ")?;
+    let (start_str, _end_str) = range.split_once('-')?;
+    let start = start_str.trim().parse::<usize>().ok()?;
+    let total = total_str.trim().parse::<usize>().ok()?;
+    Some((start.max(1), total))
+}
+
+fn strip_numbered_line(line: &str) -> Option<(usize, &str)> {
+    let trimmed = line.trim_start_matches(' ');
+    let digits_len = trimmed.bytes().take_while(u8::is_ascii_digit).count();
+    if digits_len == 0 {
+        return None;
+    }
+    let nr = trimmed[..digits_len].parse::<usize>().ok()?;
+    let after = &trimmed[digits_len..];
+    if let Some(rest) = after.strip_prefix(": ") {
+        Some((nr, rest))
+    } else if after == ":" {
+        Some((nr, ""))
+    } else if let Some(rest) = after.strip_prefix('→') {
+        Some((nr, rest))
+    } else if let Some(rest) = after.strip_prefix('\t') {
+        Some((nr, rest))
+    } else {
+        None
+    }
+}
+
+fn parse_read_code(path: String, text: &str) -> ToolOutput {
+    let mut raw_lines = text.lines().peekable();
+    let header = raw_lines
+        .peek()
+        .and_then(|line| parse_showing_lines_header(line));
+    if header.is_some() {
+        raw_lines.next();
+    }
+    let body: Vec<&str> = raw_lines.collect();
+
+    let mut first_nr = None;
+    let mut stripped = Vec::with_capacity(body.len());
+    let mut all_numbered = !body.is_empty();
+    for line in &body {
+        if let Some((nr, content)) = strip_numbered_line(line) {
+            if first_nr.is_none() {
+                first_nr = Some(nr);
+            }
+            stripped.push(content.to_owned());
+        } else {
+            all_numbered = false;
+            break;
+        }
+    }
+
+    let lines = if all_numbered {
+        stripped
+    } else {
+        body.into_iter().map(str::to_owned).collect()
+    };
+    let start_line = header
+        .map(|(start, _)| start)
+        .or(if all_numbered { first_nr } else { None })
+        .unwrap_or(1)
+        .max(1);
+    let total_lines = header.map_or(lines.len(), |(_, total)| total.max(lines.len()));
+
+    ToolOutput::ReadCode {
+        path,
+        start_line,
+        lines,
+        total_lines,
+        instructions: None,
+    }
+}
+
+fn tool_kind_label(kind: ToolKind) -> &'static str {
+    match kind {
+        ToolKind::Read => "read",
+        ToolKind::Edit => "edit",
+        ToolKind::Delete => "delete",
+        ToolKind::Move => "move",
+        ToolKind::Search => "search",
+        ToolKind::Execute => "bash",
+        ToolKind::Think => "think",
+        ToolKind::Fetch => "fetch",
+        ToolKind::SwitchMode => "mode",
+        _ => DEFAULT_TOOL_NAME,
+    }
+}
+
+fn apply_tool_contents(state: &mut AcpToolState, contents: &[ToolCallContent]) {
+    if contents.is_empty() {
+        return;
+    }
+    let mut text_parts = Vec::new();
+    for item in contents {
+        match item {
+            ToolCallContent::Diff(diff) => {
+                state.diff = Some(diff.clone());
+            }
+            ToolCallContent::Content(content) => {
+                if let Some(text) = content_block_text(&content.content)
+                    && !text.is_empty()
+                {
+                    text_parts.push(text);
+                }
+            }
+            _ => {}
+        }
+    }
+    if !text_parts.is_empty() {
+        state.output_text = text_parts.join("\n");
+    }
+}
+
+fn emit_tool_start(id: &str, state: &AcpToolState, event_tx: &EventSender) {
+    let _ = event_tx.send(AgentEvent::ToolStart(Box::new(ToolStartEvent {
+        id: id.to_owned(),
+        tool: Arc::clone(&state.name),
+        summary: state.title.clone(),
+        render_header: None,
+        annotation: None,
+        input: None,
+        raw_input: state.raw_input.clone(),
+        output: None,
+    })));
+}
+
+fn emit_tool_done(
+    id: &str,
+    state: &AcpToolState,
+    is_error: bool,
+    raw_output: Option<&Value>,
+    event_tx: &EventSender,
+) {
+    let output = if let Some(ref diff) = state.diff {
+        ToolOutput::Diff {
+            path: diff.path.to_string_lossy().into_owned(),
+            before: diff.old_text.clone().unwrap_or_default(),
+            after: diff.new_text.clone(),
+            summary: state.title.clone(),
+        }
+    } else if state.is_read_file() && !is_error && !state.output_text.is_empty() {
+        parse_read_code(state.read_path(), &state.output_text)
+    } else if !state.output_text.is_empty() {
+        ToolOutput::Plain(TextOutput::from(state.output_text.clone()))
+    } else if let Some(raw) = raw_output {
+        let rendered = match raw {
+            Value::String(s) => s.clone(),
+            Value::Null => String::new(),
+            other => serde_json::to_string_pretty(other).unwrap_or_default(),
+        };
+        ToolOutput::Plain(TextOutput::from(rendered))
+    } else {
+        ToolOutput::Plain(TextOutput::from(String::new()))
+    };
+    let _ = event_tx.send(AgentEvent::ToolDone(Box::new(ToolDoneEvent::new(
+        id.to_owned(),
+        Arc::clone(&state.name),
+        output,
+        is_error,
+    ))));
+}
+
+fn permission_prompt_fields(
+    req: &RequestPermissionRequest,
+) -> (ToolKey, Vec<String>, Option<String>) {
+    let raw_name = req
+        .tool_call
+        .fields
+        .name
+        .as_deref()
+        .filter(|n| !n.is_empty())
+        .or_else(|| req.tool_call.fields.kind.map(tool_kind_label))
+        .unwrap_or(DEFAULT_TOOL_NAME);
+    let sanitized: String = raw_name
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .take(64)
+        .collect();
+    let tool = ToolKey::parse(&sanitized)
+        .unwrap_or_else(|_| ToolKey::Native(Arc::from(DEFAULT_TOOL_NAME)));
+
+    let scope = req
+        .tool_call
+        .fields
+        .title
+        .clone()
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            req.tool_call
+                .fields
+                .locations
+                .as_ref()
+                .and_then(|locs| locs.first())
+                .map(|loc| loc.path.to_string_lossy().into_owned())
+        })
+        .unwrap_or_else(|| FALLBACK_SCOPE_LABEL.to_owned());
+
+    let options_hint = req
+        .options
+        .iter()
+        .map(|o| o.name.as_str())
+        .collect::<Vec<_>>()
+        .join(" / ");
+    let reason = (!options_hint.is_empty()).then_some(options_hint);
+    (tool, vec![scope], reason)
+}
+
+fn pick_option_by_kinds(
+    options: &[PermissionOption],
+    preferred: &[PermissionOptionKind],
+) -> RequestPermissionOutcome {
+    for kind in preferred {
+        if let Some(opt) = options.iter().find(|o| o.kind == *kind) {
+            return RequestPermissionOutcome::Selected(SelectedPermissionOutcome::new(
+                PermissionOptionId::from(opt.option_id.0.clone()),
+            ));
+        }
+    }
+    RequestPermissionOutcome::Cancelled
+}
+
+fn answer_to_outcome(
+    answer: &PermissionAnswer,
+    options: &[PermissionOption],
+) -> RequestPermissionOutcome {
+    match answer {
+        PermissionAnswer::AllowOnce => pick_option_by_kinds(
+            options,
+            &[
+                PermissionOptionKind::AllowOnce,
+                PermissionOptionKind::AllowAlways,
+            ],
+        ),
+        PermissionAnswer::AllowSession
+        | PermissionAnswer::AllowAlwaysProject
+        | PermissionAnswer::AllowAlwaysGlobal => pick_option_by_kinds(
+            options,
+            &[
+                PermissionOptionKind::AllowAlways,
+                PermissionOptionKind::AllowOnce,
+            ],
+        ),
+        PermissionAnswer::Deny
+        | PermissionAnswer::DenyWithGuidance(_)
+        | PermissionAnswer::Unattended => pick_option_by_kinds(
+            options,
+            &[
+                PermissionOptionKind::RejectOnce,
+                PermissionOptionKind::RejectAlways,
+            ],
+        ),
+        PermissionAnswer::DenyAlwaysProject | PermissionAnswer::DenyAlwaysGlobal => {
+            pick_option_by_kinds(
+                options,
+                &[
+                    PermissionOptionKind::RejectAlways,
+                    PermissionOptionKind::RejectOnce,
+                ],
+            )
+        }
+    }
+}
+
+fn find_preferred_mode(available: &[String], candidates: &[&str]) -> Option<String> {
+    candidates.iter().find_map(|candidate| {
+        available
+            .iter()
+            .find(|m| m.eq_ignore_ascii_case(candidate))
+            .cloned()
+    })
+}
+
+fn select_mode_target(available: &[String], mode: &AgentMode, yolo: bool) -> Option<String> {
+    match mode {
+        AgentMode::Plan(_) => find_preferred_mode(available, PLAN_MODES),
+        AgentMode::Build if yolo => find_preferred_mode(available, YOLO_MODES)
+            .or_else(|| find_preferred_mode(available, BUILD_MODES)),
+        AgentMode::Build => find_preferred_mode(available, BUILD_MODES),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    use agent_client_protocol_schema::v1::{
+        AgentCapabilities, InitializeResponse, PermissionOption, PermissionOptionId,
+        PermissionOptionKind, RequestPermissionOutcome, ToolCallUpdateFields,
+    };
+    use arc_swap::ArcSwap;
+    use maki_agent::{
+        AgentEvent, AgentInput, AgentMode, CancelMap, DoneReason, HistorySnapshot, InputSource,
+        SessionMailbox, ToolOutput,
+    };
+    use maki_config::PermissionsConfig;
+    use maki_config::project::{self, TrustMode};
+    use maki_providers::RequestOptions;
+    use maki_storage::id::MakiId;
+    use serde_json::{Value, json};
+    use test_case::test_case;
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, duplex};
+    use tokio::sync::mpsc::unbounded_channel;
+    use tokio::time::timeout;
+
+    use super::*;
+    use crate::agent::shared_queue::{QueueItem, QueuedInput};
+
+    const TEST_TIMEOUT: Duration = Duration::from_secs(5);
+    const SESSION_ID: &str = "sess-test-1";
+    const HELLO_PROMPT: &str = "say hi";
+    const REPLY_CHUNK_1: &str = "Hello, ";
+    const REPLY_CHUNK_2: &str = "world!";
+    const THOUGHT_TEXT: &str = "thinking...";
+    const TOOL_ID: &str = "call_1";
+    const TOOL_TITLE: &str = "Edit foo.rs";
+    const DIFF_PATH: &str = "/tmp/foo.rs";
+    const DIFF_OLD: &str = "old\n";
+    const DIFF_NEW: &str = "new\n";
+    const OPT_ALLOW_ONCE: &str = "allow_once";
+    const OPT_ALLOW_ALWAYS: &str = "allow_always";
+    const OPT_REJECT_ONCE: &str = "reject_once";
+    const OPT_REJECT_ALWAYS: &str = "reject_always";
+
+    fn test_permissions(yolo: bool) -> Arc<PermissionManager> {
+        let cwd = PathBuf::from("/tmp");
+        Arc::new(PermissionManager::new(
+            PermissionsConfig {
+                yolo,
+                ..Default::default()
+            },
+            cwd.clone(),
+            project::resolve_noninteractive(&cwd, TrustMode::Session).project_config,
+            Arc::default(),
+        ))
+    }
+
+    #[test_case("agy acp", None, "acp:agy" ; "direct_binary")]
+    #[test_case("/usr/local/bin/agy acp", Some("gemini-4"), "acp:agy/gemini-4" ; "binary_with_path_and_model")]
+    #[test_case("npx -y @agentclientprotocol/claude-agent-acp", None, "acp:claude-agent-acp" ; "npx_scoped_package")]
+    fn display_id_formats_clean_label(cmd: &str, model: Option<&str>, expected: &str) {
+        let cfg = AcpAgentConfig::parse(cmd, model.map(str::to_owned)).unwrap();
+        assert_eq!(cfg.display_id(), expected);
+    }
+
+    #[test]
+    fn parse_rejects_empty_command() {
+        assert!(AcpAgentConfig::parse("   ", None).is_err());
+    }
+
+    #[test_case(Some("read_file"), ToolKind::Read => "read" ; "agy_read_file")]
+    #[test_case(Some("Read"), ToolKind::Read => "read" ; "claude_read")]
+    #[test_case(Some("list_dir"), ToolKind::Read => "list" ; "agy_list_dir")]
+    #[test_case(Some("run_command"), ToolKind::Execute => "run_command" ; "keeps_non_read_name")]
+    #[test_case(None, ToolKind::Read => "read" ; "falls_back_to_kind")]
+    fn resolve_tool_name_normalizes_read_aliases(raw: Option<&str>, kind: ToolKind) -> String {
+        resolve_tool_name(raw, kind).to_string()
+    }
+
+    #[test_case("File snake/snake.lua", "read" => "snake/snake.lua" ; "strips_file_prefix")]
+    #[test_case("Read src/lib.rs", "read" => "src/lib.rs" ; "strips_read_prefix")]
+    #[test_case("File something", "bash" => "File something" ; "keeps_other_tool_titles")]
+    fn clean_tool_title_trims_redundant_read_prefix(title: &str, name: &str) -> String {
+        clean_tool_title(title, name)
+    }
+
+    #[test]
+    fn parse_read_code_handles_agy_and_claude_formats() {
+        let agy = "Showing lines 81-83 of 220\n81: local a = 1\n82:\n83: return a";
+        match parse_read_code("snake/snake.lua".into(), agy) {
+            ToolOutput::ReadCode {
+                path,
+                start_line,
+                lines,
+                total_lines,
+                ..
+            } => {
+                assert_eq!(path, "snake/snake.lua");
+                assert_eq!(start_line, 81);
+                assert_eq!(total_lines, 220);
+                assert_eq!(lines, vec!["local a = 1", "", "return a"]);
+            }
+            other => panic!("expected ReadCode, got {other:?}"),
+        }
+
+        let claude = "     5→fn main() {}\n     6→// end";
+        match parse_read_code("main.rs".into(), claude) {
+            ToolOutput::ReadCode {
+                start_line,
+                lines,
+                total_lines,
+                ..
+            } => {
+                assert_eq!(start_line, 5);
+                assert_eq!(total_lines, 2);
+                assert_eq!(lines, vec!["fn main() {}", "// end"]);
+            }
+            other => panic!("expected ReadCode, got {other:?}"),
+        }
+    }
+
+    #[test_case(&["default", "accept-edits", "auto", "plan"], false, false => Some("default".into()) ; "agy_build_default")]
+    #[test_case(&["default", "accept-edits", "auto", "plan"], false, true => Some("auto".into()) ; "agy_build_yolo")]
+    #[test_case(&["default", "accept-edits", "auto", "plan"], true, true => Some("plan".into()) ; "agy_plan_ignores_yolo")]
+    #[test_case(&["default", "acceptEdits", "plan", "dontAsk", "bypassPermissions"], false, true => Some("bypassPermissions".into()) ; "claude_prefers_bypass")]
+    #[test_case(&["default", "plan"], false, true => Some("default".into()) ; "fallback_when_no_yolo_mode")]
+    fn select_mode_target_picks_expected_mode(
+        available: &[&str],
+        plan: bool,
+        yolo: bool,
+    ) -> Option<String> {
+        let modes: Vec<String> = available.iter().map(|s| (*s).to_owned()).collect();
+        let agent_mode = if plan {
+            AgentMode::Plan(PathBuf::from("/tmp/plan.md"))
+        } else {
+            AgentMode::Build
+        };
+        select_mode_target(&modes, &agent_mode, yolo)
+    }
+
+    #[test_case(PermissionAnswer::AllowOnce, OPT_ALLOW_ONCE ; "allow_once")]
+    #[test_case(PermissionAnswer::AllowSession, OPT_ALLOW_ALWAYS ; "allow_session")]
+    #[test_case(PermissionAnswer::Deny, OPT_REJECT_ONCE ; "deny")]
+    #[test_case(PermissionAnswer::DenyAlwaysProject, OPT_REJECT_ALWAYS ; "deny_always")]
+    fn answer_maps_to_expected_permission_option(answer: PermissionAnswer, expected_id: &str) {
+        let options = vec![
+            PermissionOption::new(
+                PermissionOptionId::from(OPT_ALLOW_ONCE),
+                "Allow once",
+                PermissionOptionKind::AllowOnce,
+            ),
+            PermissionOption::new(
+                PermissionOptionId::from(OPT_ALLOW_ALWAYS),
+                "Allow always",
+                PermissionOptionKind::AllowAlways,
+            ),
+            PermissionOption::new(
+                PermissionOptionId::from(OPT_REJECT_ONCE),
+                "Reject once",
+                PermissionOptionKind::RejectOnce,
+            ),
+            PermissionOption::new(
+                PermissionOptionId::from(OPT_REJECT_ALWAYS),
+                "Reject always",
+                PermissionOptionKind::RejectAlways,
+            ),
+        ];
+        match answer_to_outcome(&answer, &options) {
+            RequestPermissionOutcome::Selected(selected) => {
+                assert_eq!(selected.option_id.0.as_ref(), expected_id);
+            }
+            other => panic!("expected Selected({expected_id}), got {other:?}"),
+        }
+    }
+
+    fn make_input(text: &str) -> AgentInput {
+        let opts = RequestOptions::default();
+        AgentInput {
+            message: text.to_owned(),
+            mode: AgentMode::Build,
+            images: Vec::new(),
+            preamble: Vec::new(),
+            earlier: Vec::new(),
+            thinking: opts.thinking,
+            fast: opts.fast,
+            workflow: false,
+            prompt: None,
+            source: InputSource::Tui,
+        }
+    }
+
+    async fn write_rpc(writer: &mut (impl AsyncWrite + Unpin), val: &Value) {
+        let mut s = serde_json::to_string(val).unwrap();
+        s.push('\n');
+        writer.write_all(s.as_bytes()).await.unwrap();
+        writer.flush().await.unwrap();
+    }
+
+    async fn read_rpc(lines: &mut Lines<BufReader<impl AsyncRead + Unpin>>) -> Value {
+        let line = timeout(TEST_TIMEOUT, lines.next_line())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        serde_json::from_str(&line).unwrap()
+    }
+
+    #[tokio::test]
+    async fn full_prompt_streams_thought_tool_diff_permission_and_text() {
+        let (client_in, server_in) = duplex(16 * 1024);
+        let (server_out, client_out) = duplex(16 * 1024);
+        let (_stderr_w, client_err) = duplex(1024);
+
+        let io = Mutex::new(Some(AcpIo {
+            stdin: Box::new(client_in),
+            stdout: Box::new(client_out),
+            stderr: Box::new(client_err),
+            process: None,
+        }));
+
+        let (agent_tx, mut agent_rx) = unbounded_channel();
+        let (answer_tx, answer_rx) = unbounded_channel();
+        let (queue_tx, queue_rx, notify_rx) = shared_queue::queue();
+        let cancels = RunCancels::new();
+        let ends = LoopEnds {
+            shared_history: Arc::new(ArcSwap::from_pointee(HistorySnapshot::default())),
+            agent_tx,
+            answer_rx,
+            queue: Arc::new(queue_rx),
+            notify_rx,
+            cancels: Arc::clone(&cancels),
+            mailbox: SessionMailbox::register(MakiId::generate()),
+            subagent_cancels: Arc::new(CancelMap::new()),
+        };
+
+        let (_cmd_tx, cmd_rx) = unbounded_channel();
+        let cfg = AcpAgentConfig::parse("fake-acp", None).unwrap();
+        let acp_loop = AcpLoop::with_spawner(
+            cfg,
+            ends,
+            cmd_rx,
+            None,
+            test_permissions(false),
+            PathBuf::from("/tmp"),
+            Box::new(move |_| {
+                io.lock()
+                    .unwrap()
+                    .take()
+                    .ok_or_else(|| io::Error::other("already spawned"))
+            }),
+        );
+        let loop_task = tokio::spawn(acp_loop.run());
+
+        let server_task = tokio::spawn(async move {
+            let mut reader = BufReader::new(server_in).lines();
+            let mut writer = server_out;
+
+            let init_msg = read_rpc(&mut reader).await;
+            assert_eq!(init_msg["method"], METHOD_INITIALIZE);
+            let init_resp = InitializeResponse::new(ProtocolVersion::V1)
+                .agent_capabilities(AgentCapabilities::new());
+            write_rpc(
+                &mut writer,
+                &json!({"jsonrpc": JSONRPC_VERSION, "id": init_msg["id"], "result": init_resp}),
+            )
+            .await;
+
+            let new_msg = read_rpc(&mut reader).await;
+            assert_eq!(new_msg["method"], METHOD_SESSION_NEW);
+            let new_resp = NewSessionResponse::new(SESSION_ID);
+            write_rpc(
+                &mut writer,
+                &json!({"jsonrpc": JSONRPC_VERSION, "id": new_msg["id"], "result": new_resp}),
+            )
+            .await;
+
+            let prompt_msg = read_rpc(&mut reader).await;
+            assert_eq!(prompt_msg["method"], METHOD_SESSION_PROMPT);
+
+            write_rpc(
+                &mut writer,
+                &json!({
+                    "jsonrpc": JSONRPC_VERSION,
+                    "method": METHOD_SESSION_UPDATE,
+                    "params": {
+                        "sessionId": SESSION_ID,
+                        "update": {
+                            "sessionUpdate": "agent_thought_chunk",
+                            "content": {"type": "text", "text": THOUGHT_TEXT}
+                        }
+                    }
+                }),
+            )
+            .await;
+
+            write_rpc(
+                &mut writer,
+                &json!({
+                    "jsonrpc": JSONRPC_VERSION,
+                    "method": METHOD_SESSION_UPDATE,
+                    "params": {
+                        "sessionId": SESSION_ID,
+                        "update": {
+                            "sessionUpdate": "tool_call",
+                            "toolCallId": TOOL_ID,
+                            "title": TOOL_TITLE,
+                            "kind": "edit",
+                            "status": "in_progress"
+                        }
+                    }
+                }),
+            )
+            .await;
+
+            let perm_req = RequestPermissionRequest::new(
+                SESSION_ID,
+                ToolCallUpdate::new(TOOL_ID, ToolCallUpdateFields::default().title(TOOL_TITLE)),
+                vec![PermissionOption::new(
+                    PermissionOptionId::from(OPT_ALLOW_ONCE),
+                    "Allow once",
+                    PermissionOptionKind::AllowOnce,
+                )],
+            );
+            write_rpc(
+                &mut writer,
+                &json!({
+                    "jsonrpc": JSONRPC_VERSION,
+                    "id": 99,
+                    "method": METHOD_REQUEST_PERMISSION,
+                    "params": perm_req
+                }),
+            )
+            .await;
+
+            let perm_reply = read_rpc(&mut reader).await;
+            assert_eq!(perm_reply["id"], 99);
+            assert_eq!(perm_reply["result"]["outcome"]["optionId"], OPT_ALLOW_ONCE);
+
+            write_rpc(
+                &mut writer,
+                &json!({
+                    "jsonrpc": JSONRPC_VERSION,
+                    "method": METHOD_SESSION_UPDATE,
+                    "params": {
+                        "sessionId": SESSION_ID,
+                        "update": {
+                            "sessionUpdate": "tool_call_update",
+                            "toolCallId": TOOL_ID,
+                            "status": "completed",
+                            "content": [{
+                                "type": "diff",
+                                "path": DIFF_PATH,
+                                "oldText": DIFF_OLD,
+                                "newText": DIFF_NEW
+                            }]
+                        }
+                    }
+                }),
+            )
+            .await;
+
+            for chunk in [REPLY_CHUNK_1, REPLY_CHUNK_2] {
+                write_rpc(
+                    &mut writer,
+                    &json!({
+                        "jsonrpc": JSONRPC_VERSION,
+                        "method": METHOD_SESSION_UPDATE,
+                        "params": {
+                            "sessionId": SESSION_ID,
+                            "update": {
+                                "sessionUpdate": "agent_message_chunk",
+                                "content": {"type": "text", "text": chunk}
+                            }
+                        }
+                    }),
+                )
+                .await;
+            }
+
+            let prompt_resp = PromptResponse::new(StopReason::EndTurn);
+            write_rpc(
+                &mut writer,
+                &json!({"jsonrpc": JSONRPC_VERSION, "id": prompt_msg["id"], "result": prompt_resp}),
+            )
+            .await;
+        });
+
+        queue_tx.push(QueueItem::Message(QueuedInput {
+            text: HELLO_PROMPT.into(),
+            input: make_input(HELLO_PROMPT),
+            run_id: 1,
+            displayed: true,
+        }));
+
+        let mut got_thought = String::new();
+        let mut got_text = String::new();
+        let mut got_diff = false;
+        let mut got_done = false;
+
+        while let Some(env) = timeout(TEST_TIMEOUT, agent_rx.recv()).await.unwrap() {
+            match env.event {
+                AgentEvent::ThinkingDelta { text } => got_thought.push_str(&text),
+                AgentEvent::TextDelta { text } => got_text.push_str(&text),
+                AgentEvent::PermissionRequest { id, .. } => {
+                    let encoded = TaggedAnswer::new(&id, PermissionAnswer::AllowOnce).encode();
+                    answer_tx.send(encoded).unwrap();
+                }
+                AgentEvent::ToolDone(done) => {
+                    if let ToolOutput::Diff {
+                        path,
+                        before,
+                        after,
+                        ..
+                    } = &*done.output
+                    {
+                        assert_eq!(path, DIFF_PATH);
+                        assert_eq!(before, DIFF_OLD);
+                        assert_eq!(after, DIFF_NEW);
+                        got_diff = true;
+                    }
+                }
+                AgentEvent::Done { reason, .. } => {
+                    assert_eq!(reason, DoneReason::EndTurn);
+                    got_done = true;
+                }
+                AgentEvent::QueueDrained => break,
+                _ => {}
+            }
+        }
+
+        drop(queue_tx);
+        server_task.await.unwrap();
+        loop_task.await.unwrap();
+
+        assert_eq!(got_thought, THOUGHT_TEXT);
+        assert_eq!(got_text, format!("{REPLY_CHUNK_1}{REPLY_CHUNK_2}"));
+        assert!(got_diff);
+        assert!(got_done);
+    }
+
+    #[tokio::test]
+    async fn cancel_sends_session_cancel_and_cancels_pending_permission() {
+        let (client_in, server_in) = duplex(16 * 1024);
+        let (server_out, client_out) = duplex(16 * 1024);
+        let (_stderr_w, client_err) = duplex(1024);
+
+        let io = Mutex::new(Some(AcpIo {
+            stdin: Box::new(client_in),
+            stdout: Box::new(client_out),
+            stderr: Box::new(client_err),
+            process: None,
+        }));
+
+        let (agent_tx, mut agent_rx) = unbounded_channel();
+        let (_answer_tx, answer_rx) = unbounded_channel();
+        let (queue_tx, queue_rx, notify_rx) = shared_queue::queue();
+        let cancels = RunCancels::new();
+        let ends = LoopEnds {
+            shared_history: Arc::new(ArcSwap::from_pointee(HistorySnapshot::default())),
+            agent_tx,
+            answer_rx,
+            queue: Arc::new(queue_rx),
+            notify_rx,
+            cancels: Arc::clone(&cancels),
+            mailbox: SessionMailbox::register(MakiId::generate()),
+            subagent_cancels: Arc::new(CancelMap::new()),
+        };
+
+        let (_cmd_tx, cmd_rx) = unbounded_channel();
+        let cfg = AcpAgentConfig::parse("fake-acp", None).unwrap();
+        let acp_loop = AcpLoop::with_spawner(
+            cfg,
+            ends,
+            cmd_rx,
+            None,
+            test_permissions(false),
+            PathBuf::from("/tmp"),
+            Box::new(move |_| {
+                io.lock()
+                    .unwrap()
+                    .take()
+                    .ok_or_else(|| io::Error::other("already spawned"))
+            }),
+        );
+        let loop_task = tokio::spawn(acp_loop.run());
+
+        let server_task = tokio::spawn(async move {
+            let mut reader = BufReader::new(server_in).lines();
+            let mut writer = server_out;
+
+            let init_msg = read_rpc(&mut reader).await;
+            let init_resp = InitializeResponse::new(ProtocolVersion::V1)
+                .agent_capabilities(AgentCapabilities::new());
+            write_rpc(
+                &mut writer,
+                &json!({"jsonrpc": JSONRPC_VERSION, "id": init_msg["id"], "result": init_resp}),
+            )
+            .await;
+
+            let new_msg = read_rpc(&mut reader).await;
+            let new_resp = NewSessionResponse::new(SESSION_ID);
+            write_rpc(
+                &mut writer,
+                &json!({"jsonrpc": JSONRPC_VERSION, "id": new_msg["id"], "result": new_resp}),
+            )
+            .await;
+
+            let prompt_msg = read_rpc(&mut reader).await;
+
+            let perm_req = RequestPermissionRequest::new(
+                SESSION_ID,
+                ToolCallUpdate::new(TOOL_ID, ToolCallUpdateFields::default().title(TOOL_TITLE)),
+                vec![PermissionOption::new(
+                    PermissionOptionId::from(OPT_ALLOW_ONCE),
+                    "Allow once",
+                    PermissionOptionKind::AllowOnce,
+                )],
+            );
+            write_rpc(
+                &mut writer,
+                &json!({
+                    "jsonrpc": JSONRPC_VERSION,
+                    "id": 77,
+                    "method": METHOD_REQUEST_PERMISSION,
+                    "params": perm_req
+                }),
+            )
+            .await;
+
+            let cancel_notif = read_rpc(&mut reader).await;
+            assert_eq!(cancel_notif["method"], METHOD_SESSION_CANCEL);
+            let perm_reply = read_rpc(&mut reader).await;
+            assert_eq!(perm_reply["id"], 77);
+            assert_eq!(perm_reply["result"]["outcome"]["outcome"], "cancelled");
+
+            let prompt_resp = PromptResponse::new(StopReason::Cancelled);
+            write_rpc(
+                &mut writer,
+                &json!({"jsonrpc": JSONRPC_VERSION, "id": prompt_msg["id"], "result": prompt_resp}),
+            )
+            .await;
+        });
+
+        queue_tx.push(QueueItem::Message(QueuedInput {
+            text: HELLO_PROMPT.into(),
+            input: make_input(HELLO_PROMPT),
+            run_id: 1,
+            displayed: true,
+        }));
+
+        let mut got_cancelled = false;
+        while let Some(env) = timeout(TEST_TIMEOUT, agent_rx.recv()).await.unwrap() {
+            match env.event {
+                AgentEvent::PermissionRequest { .. } => {
+                    cancels.cancel(1);
+                }
+                AgentEvent::Done { reason, .. } => {
+                    assert_eq!(reason, DoneReason::Cancelled);
+                    got_cancelled = true;
+                }
+                AgentEvent::QueueDrained => break,
+                _ => {}
+            }
+        }
+
+        drop(queue_tx);
+        server_task.await.unwrap();
+        loop_task.await.unwrap();
+        assert!(got_cancelled);
+    }
+
+    #[tokio::test]
+    async fn yolo_auto_approves_permission_requests() {
+        let (client_in, server_in) = duplex(16 * 1024);
+        let (server_out, client_out) = duplex(16 * 1024);
+        let (_stderr_w, client_err) = duplex(1024);
+
+        let io = Mutex::new(Some(AcpIo {
+            stdin: Box::new(client_in),
+            stdout: Box::new(client_out),
+            stderr: Box::new(client_err),
+            process: None,
+        }));
+
+        let (agent_tx, mut agent_rx) = unbounded_channel();
+        let (answer_tx, answer_rx) = unbounded_channel();
+        let (queue_tx, queue_rx, notify_rx) = shared_queue::queue();
+        let cancels = RunCancels::new();
+        let ends = LoopEnds {
+            shared_history: Arc::new(ArcSwap::from_pointee(HistorySnapshot::default())),
+            agent_tx,
+            answer_rx,
+            queue: Arc::new(queue_rx),
+            notify_rx,
+            cancels: Arc::clone(&cancels),
+            mailbox: SessionMailbox::register(MakiId::generate()),
+            subagent_cancels: Arc::new(CancelMap::new()),
+        };
+
+        let (_cmd_tx, cmd_rx) = unbounded_channel();
+        let permissions = test_permissions(false);
+        let cfg = AcpAgentConfig::parse("fake-acp", None).unwrap();
+        let acp_loop = AcpLoop::with_spawner(
+            cfg,
+            ends,
+            cmd_rx,
+            None,
+            Arc::clone(&permissions),
+            PathBuf::from("/tmp"),
+            Box::new(move |_| {
+                io.lock()
+                    .unwrap()
+                    .take()
+                    .ok_or_else(|| io::Error::other("already spawned"))
+            }),
+        );
+        let loop_task = tokio::spawn(acp_loop.run());
+
+        let server_task = tokio::spawn(async move {
+            let mut reader = BufReader::new(server_in).lines();
+            let mut writer = server_out;
+
+            let init_msg = read_rpc(&mut reader).await;
+            write_rpc(
+                &mut writer,
+                &json!({"jsonrpc": JSONRPC_VERSION, "id": init_msg["id"], "result": InitializeResponse::new(ProtocolVersion::V1).agent_capabilities(AgentCapabilities::new())}),
+            )
+            .await;
+
+            let new_msg = read_rpc(&mut reader).await;
+            write_rpc(
+                &mut writer,
+                &json!({
+                    "jsonrpc": JSONRPC_VERSION,
+                    "id": new_msg["id"],
+                    "result": {
+                        "sessionId": SESSION_ID,
+                        "modes": {
+                            "currentModeId": "default",
+                            "availableModes": [
+                                {"id": "default", "name": "Default"},
+                                {"id": "auto", "name": "Auto"},
+                                {"id": "plan", "name": "Plan"}
+                            ]
+                        }
+                    }
+                }),
+            )
+            .await;
+
+            let set_auto = read_rpc(&mut reader).await;
+            assert_eq!(set_auto["method"], METHOD_SESSION_SET_MODE);
+            assert_eq!(set_auto["params"]["modeId"], "auto");
+            write_rpc(
+                &mut writer,
+                &json!({"jsonrpc": JSONRPC_VERSION, "id": set_auto["id"], "result": {}}),
+            )
+            .await;
+
+            let prompt_msg = read_rpc(&mut reader).await;
+            let perm_req = RequestPermissionRequest::new(
+                SESSION_ID,
+                ToolCallUpdate::new(TOOL_ID, ToolCallUpdateFields::default().title(TOOL_TITLE)),
+                vec![
+                    PermissionOption::new(
+                        PermissionOptionId::from(OPT_ALLOW_ONCE),
+                        "Allow once",
+                        PermissionOptionKind::AllowOnce,
+                    ),
+                    PermissionOption::new(
+                        PermissionOptionId::from(OPT_ALLOW_ALWAYS),
+                        "Allow always",
+                        PermissionOptionKind::AllowAlways,
+                    ),
+                ],
+            );
+            write_rpc(
+                &mut writer,
+                &json!({
+                    "jsonrpc": JSONRPC_VERSION,
+                    "id": 55,
+                    "method": METHOD_REQUEST_PERMISSION,
+                    "params": perm_req
+                }),
+            )
+            .await;
+
+            let perm_reply = read_rpc(&mut reader).await;
+            assert_eq!(perm_reply["id"], 55);
+            assert_eq!(perm_reply["result"]["outcome"]["optionId"], OPT_ALLOW_ONCE);
+
+            write_rpc(
+                &mut writer,
+                &json!({"jsonrpc": JSONRPC_VERSION, "id": prompt_msg["id"], "result": PromptResponse::new(StopReason::EndTurn)}),
+            )
+            .await;
+
+            let set_default = read_rpc(&mut reader).await;
+            assert_eq!(set_default["method"], METHOD_SESSION_SET_MODE);
+            assert_eq!(set_default["params"]["modeId"], "default");
+            write_rpc(
+                &mut writer,
+                &json!({"jsonrpc": JSONRPC_VERSION, "id": set_default["id"], "result": {}}),
+            )
+            .await;
+
+            let prompt_msg_2 = read_rpc(&mut reader).await;
+            let perm_req_2 = RequestPermissionRequest::new(
+                SESSION_ID,
+                ToolCallUpdate::new(TOOL_ID, ToolCallUpdateFields::default().title(TOOL_TITLE)),
+                vec![PermissionOption::new(
+                    PermissionOptionId::from(OPT_ALLOW_ONCE),
+                    "Allow once",
+                    PermissionOptionKind::AllowOnce,
+                )],
+            );
+            write_rpc(
+                &mut writer,
+                &json!({
+                    "jsonrpc": JSONRPC_VERSION,
+                    "id": 56,
+                    "method": METHOD_REQUEST_PERMISSION,
+                    "params": perm_req_2
+                }),
+            )
+            .await;
+
+            let perm_reply_2 = read_rpc(&mut reader).await;
+            assert_eq!(perm_reply_2["id"], 56);
+            assert_eq!(
+                perm_reply_2["result"]["outcome"]["optionId"],
+                OPT_ALLOW_ONCE
+            );
+
+            write_rpc(
+                &mut writer,
+                &json!({"jsonrpc": JSONRPC_VERSION, "id": prompt_msg_2["id"], "result": PromptResponse::new(StopReason::EndTurn)}),
+            )
+            .await;
+        });
+
+        assert!(permissions.toggle_yolo());
+        queue_tx.push(QueueItem::Message(QueuedInput {
+            text: HELLO_PROMPT.into(),
+            input: make_input(HELLO_PROMPT),
+            run_id: 1,
+            displayed: true,
+        }));
+
+        while let Some(env) = timeout(TEST_TIMEOUT, agent_rx.recv()).await.unwrap() {
+            match env.event {
+                AgentEvent::PermissionRequest { .. } => {
+                    panic!("yolo mode must not prompt the UI");
+                }
+                AgentEvent::QueueDrained => break,
+                _ => {}
+            }
+        }
+
+        assert!(!permissions.toggle_yolo());
+        queue_tx.push(QueueItem::Message(QueuedInput {
+            text: HELLO_PROMPT.into(),
+            input: make_input(HELLO_PROMPT),
+            run_id: 2,
+            displayed: true,
+        }));
+
+        let mut prompted_after_disable = false;
+        while let Some(env) = timeout(TEST_TIMEOUT, agent_rx.recv()).await.unwrap() {
+            match env.event {
+                AgentEvent::PermissionRequest { id, .. } => {
+                    prompted_after_disable = true;
+                    let encoded = TaggedAnswer {
+                        request_id: id,
+                        answer: PermissionAnswer::AllowOnce,
+                    }
+                    .encode();
+                    answer_tx.send(encoded).unwrap();
+                }
+                AgentEvent::QueueDrained => break,
+                _ => {}
+            }
+        }
+        assert!(prompted_after_disable);
+
+        drop(queue_tx);
+        server_task.await.unwrap();
+        loop_task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn discovers_models_and_switches_live_via_command() {
+        const MODEL_FIRST: &str = "gemini-4-neon";
+        const MODEL_SECOND: &str = "claude-opus-5-5";
+
+        let (client_in, server_in) = duplex(16 * 1024);
+        let (server_out, client_out) = duplex(16 * 1024);
+        let (_stderr_w, client_err) = duplex(1024);
+
+        let io = Mutex::new(Some(AcpIo {
+            stdin: Box::new(client_in),
+            stdout: Box::new(client_out),
+            stderr: Box::new(client_err),
+            process: None,
+        }));
+
+        let (agent_tx, _agent_rx) = unbounded_channel();
+        let (_answer_tx, answer_rx) = unbounded_channel();
+        let (cmd_tx, cmd_rx) = unbounded_channel();
+        let (queue_tx, queue_rx, notify_rx) = shared_queue::queue();
+        let cancels = RunCancels::new();
+        let ends = LoopEnds {
+            shared_history: Arc::new(ArcSwap::from_pointee(HistorySnapshot::default())),
+            agent_tx,
+            answer_rx,
+            queue: Arc::new(queue_rx),
+            notify_rx,
+            cancels: Arc::clone(&cancels),
+            mailbox: SessionMailbox::register(MakiId::generate()),
+            subagent_cancels: Arc::new(CancelMap::new()),
+        };
+
+        let available = Arc::new(ArcSwapOption::empty());
+        let changed = Arc::new(Notify::new());
+        let bridge = AcpModelBridge::new(Arc::clone(&available), Arc::clone(&changed));
+
+        let cfg = AcpAgentConfig::parse("fake-acp", None).unwrap();
+        let acp_loop = AcpLoop::with_spawner(
+            cfg,
+            ends,
+            cmd_rx,
+            Some(bridge.clone()),
+            test_permissions(false),
+            PathBuf::from("/tmp"),
+            Box::new(move |_| {
+                io.lock()
+                    .unwrap()
+                    .take()
+                    .ok_or_else(|| io::Error::other("already spawned"))
+            }),
+        );
+        let loop_task = tokio::spawn(acp_loop.run());
+
+        let server_task = tokio::spawn(async move {
+            let mut reader = BufReader::new(server_in).lines();
+            let mut writer = server_out;
+
+            let init_msg = read_rpc(&mut reader).await;
+            write_rpc(
+                &mut writer,
+                &json!({"jsonrpc": JSONRPC_VERSION, "id": init_msg["id"], "result": InitializeResponse::new(ProtocolVersion::V1).agent_capabilities(AgentCapabilities::new())}),
+            )
+            .await;
+
+            let new_msg = read_rpc(&mut reader).await;
+            write_rpc(
+                &mut writer,
+                &json!({
+                    "jsonrpc": JSONRPC_VERSION,
+                    "id": new_msg["id"],
+                    "result": {
+                        "sessionId": SESSION_ID,
+                        "configOptions": [{
+                            "id": MODEL_CONFIG_ID,
+                            "name": "Model",
+                            "category": "model",
+                            "type": "select",
+                            "currentValue": MODEL_FIRST,
+                            "options": [
+                                {"value": MODEL_FIRST, "name": "Gemini 4 Neon"},
+                                {"value": MODEL_SECOND, "name": "Claude Opus 5.5"}
+                            ]
+                        }]
+                    }
+                }),
+            )
+            .await;
+
+            let set_msg = read_rpc(&mut reader).await;
+            assert_eq!(set_msg["method"], METHOD_SESSION_SET_CONFIG);
+            assert_eq!(set_msg["params"]["configId"], MODEL_CONFIG_ID);
+            assert_eq!(set_msg["params"]["value"], MODEL_SECOND);
+            write_rpc(
+                &mut writer,
+                &json!({
+                    "jsonrpc": JSONRPC_VERSION,
+                    "id": set_msg["id"],
+                    "result": {
+                        "configOptions": [{
+                            "id": MODEL_CONFIG_ID,
+                            "name": "Model",
+                            "category": "model",
+                            "type": "select",
+                            "currentValue": MODEL_SECOND,
+                            "options": [
+                                {"value": MODEL_FIRST, "name": "Gemini 4 Neon"},
+                                {"value": MODEL_SECOND, "name": "Claude Opus 5.5"}
+                            ]
+                        }]
+                    }
+                }),
+            )
+            .await;
+        });
+
+        timeout(TEST_TIMEOUT, changed.notified()).await.unwrap();
+        let list = available.load_full().unwrap();
+        assert!(!list.loading);
+        assert_eq!(
+            list.specs,
+            vec![
+                format!("{ACP_PROVIDER_SLUG}/{MODEL_FIRST}"),
+                format!("{ACP_PROVIDER_SLUG}/{MODEL_SECOND}"),
+            ]
+        );
+        assert_eq!(
+            bridge.current.load_full().as_deref().map(String::as_str),
+            Some(MODEL_FIRST)
+        );
+
+        cmd_tx
+            .send(AcpCommand::SetModel(MODEL_SECOND.into()))
+            .unwrap();
+        timeout(TEST_TIMEOUT, changed.notified()).await.unwrap();
+        assert_eq!(
+            bridge.current.load_full().as_deref().map(String::as_str),
+            Some(MODEL_SECOND)
+        );
+
+        drop(cmd_tx);
+        drop(queue_tx);
+        server_task.await.unwrap();
+        loop_task.await.unwrap();
+    }
+}

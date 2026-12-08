@@ -242,6 +242,10 @@ pub struct Cli {
     #[arg(long, hide = true)]
     pub thinking_display: Option<String>,
 
+    /// Run TUI as an ACP client connected to an external agent command (e.g. "agy acp")
+    #[arg(long, value_name = "CMD")]
+    pub acp_agent: Option<String>,
+
     /// Initial prompt (reads stdin if piped)
     #[arg(value_name = "PROMPT")]
     pub initial_prompt: Option<String>,
@@ -328,7 +332,7 @@ impl Cli {
     /// `--verbose` stay out, because Claude Code wrappers pass them on every
     /// path. `every_visible_flag_is_placed` makes each new flag pick a side,
     /// and the matrix in `site/docs/content/cli/_index.md` is a copy by hand.
-    fn scoped_flags(&self) -> [ScopedFlag; 6] {
+    fn scoped_flags(&self) -> [ScopedFlag; 7] {
         let host_prompt = self.host_prompt();
         [
             ScopedFlag {
@@ -360,6 +364,11 @@ impl Cli {
                 name: "image",
                 set: !self.images.is_empty(),
                 paths: &[RunPath::Print],
+            },
+            ScopedFlag {
+                name: "acp-agent",
+                set: self.acp_agent.is_some(),
+                paths: &[RunPath::Tui],
             },
         ]
     }

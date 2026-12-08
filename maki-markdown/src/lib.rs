@@ -10,6 +10,7 @@ const BULLET: &str = "• ";
 const LIST_INDENT_STEP: usize = 2;
 const MAX_HEADING_LEVEL: u8 = 6;
 const FENCE_MIN: usize = 3;
+const FILE_URL_SCHEME: &str = "file://";
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct Emphasis {
@@ -552,6 +553,17 @@ fn parse_inline_impl(text: &str, base: Emphasis, mode: ParseMode) -> Vec<InlineS
             continue;
         }
 
+        if mode == ParseMode::WithCode
+            && bytes[pos] == b'['
+            && let Some((label, end)) = try_file_link(text, pos)
+        {
+            flush_plain(&mut spans, &text[plain_start..pos], base, mode);
+            spans.push(InlineSpan::code(label, base));
+            pos = end;
+            plain_start = pos;
+            continue;
+        }
+
         let outcome = match bytes[pos] {
             b'*' => try_star_emphasis(bytes, pos),
             b'~' => try_strike_emphasis(bytes, pos),
@@ -602,6 +614,72 @@ fn count_run(bytes: &[u8], pos: usize, ch: u8) -> usize {
 
 fn count_backtick_run(bytes: &[u8], pos: usize) -> usize {
     count_run(bytes, pos, b'`')
+}
+
+fn try_file_link(text: &str, pos: usize) -> Option<(String, usize)> {
+    let bytes = text.as_bytes();
+    let mut i = pos + 1;
+    while i < bytes.len() && bytes[i] != b']' && bytes[i] != b'\n' {
+        i += 1;
+    }
+    if i <= pos + 1 || i + 2 >= bytes.len() || bytes[i] != b']' || bytes[i + 1] != b'(' {
+        return None;
+    }
+    let url_start = i + 2;
+    if !text[url_start..].starts_with(FILE_URL_SCHEME) {
+        return None;
+    }
+    let mut depth = 1usize;
+    let mut j = url_start;
+    while j < bytes.len() && bytes[j] != b'\n' {
+        match bytes[j] {
+            b'(' => depth += 1,
+            b')' => {
+                depth -= 1;
+                if depth == 0 {
+                    break;
+                }
+            }
+            _ => {}
+        }
+        j += 1;
+    }
+    if depth != 0 || j >= bytes.len() {
+        return None;
+    }
+
+    let raw_label = &text[pos + 1..i];
+    let label = raw_label
+        .strip_prefix('`')
+        .and_then(|s| s.strip_suffix('`'))
+        .filter(|s| !s.is_empty())
+        .unwrap_or(raw_label);
+    let url = &text[url_start..j];
+    let rendered = match file_link_lines(url) {
+        Some(lines) if !label.contains(':') && !label.contains("#L") => format!("{label}:{lines}"),
+        _ => label.to_owned(),
+    };
+    Some((rendered, j + 1))
+}
+
+fn file_link_lines(url: &str) -> Option<String> {
+    let (_, fragment) = url.split_once('#')?;
+    let rest = fragment.strip_prefix('L')?;
+    if let Some((start, end)) = rest.split_once('-') {
+        let end = end.strip_prefix('L').unwrap_or(end);
+        if !start.is_empty()
+            && start.bytes().all(|b| b.is_ascii_digit())
+            && !end.is_empty()
+            && end.bytes().all(|b| b.is_ascii_digit())
+        {
+            return Some(format!("{start}-{end}"));
+        }
+        return None;
+    }
+    if !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit()) {
+        return Some(rest.to_owned());
+    }
+    None
 }
 
 fn find_code_span_close(bytes: &[u8], pos: usize, run_len: usize) -> Option<(usize, usize, usize)> {
@@ -1261,5 +1339,38 @@ mod tests {
         let strip =
             |s: &str| -> String { s.chars().filter(|c| !STRIP_DELIMS.contains(c)).collect() };
         assert_eq!(strip(&visible), strip(input));
+    }
+
+    #[test_case("[Cargo.toml](file:///repo/Cargo.toml)", "Cargo.toml" ; "plain_file_link")]
+    #[test_case("[`Cargo.toml`](file:///repo/Cargo.toml)", "Cargo.toml" ; "backticked_label")]
+    #[test_case("[main.rs](file:///repo/src/main.rs#L42)", "main.rs:42" ; "single_line_anchor")]
+    #[test_case("[main.rs](file:///repo/src/main.rs#L10-L20)", "main.rs:10-20" ; "line_range_anchor")]
+    #[test_case("[main.rs:10](file:///repo/src/main.rs#L10)", "main.rs:10" ; "label_already_has_line")]
+    fn file_links_render_as_inline_code(input: &str, expected: &str) {
+        let spans = parse_inline(input);
+        assert_eq!(spans, vec![InlineSpan::code(expected, Emphasis::default())]);
+    }
+
+    #[test]
+    fn http_link_stays_plain_text() {
+        let input = "see [docs](https://example.com/docs)";
+        let spans = parse_inline(input);
+        assert_eq!(span_text(&spans), input);
+        assert!(spans.iter().all(|s| s.kind == SpanKind::Text));
+    }
+
+    #[test]
+    fn file_link_inside_code_span_stays_literal() {
+        let spans = parse_inline("`[a](file:///a)`");
+        assert_eq!(
+            spans,
+            vec![InlineSpan::code("[a](file:///a)", Emphasis::default())]
+        );
+    }
+
+    #[test]
+    fn file_link_preserves_surrounding_bold_emphasis() {
+        let spans = parse_inline("**[Cargo.toml](file:///repo/Cargo.toml)**");
+        assert_eq!(spans, vec![InlineSpan::code("Cargo.toml", Emphasis::BOLD)]);
     }
 }

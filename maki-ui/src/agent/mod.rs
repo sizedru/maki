@@ -1,3 +1,4 @@
+mod acp_loop;
 mod agent_loop;
 pub(crate) mod model_slots;
 mod run_cancels;
@@ -29,6 +30,9 @@ use tracing::{info, warn};
 
 use crate::app::App;
 
+pub use self::acp_loop::AcpAgentConfig;
+use self::acp_loop::AcpLoop;
+pub(crate) use self::acp_loop::{ACP_PROVIDER_SLUG, AcpCommand, AcpModelBridge};
 use self::agent_loop::{AgentLoop, LoopEnds};
 pub(crate) use self::model_slots::ModelSlots;
 pub(crate) use self::shared_queue::{QueueSender, QueuedMessage};
@@ -55,6 +59,8 @@ pub(crate) struct AgentDeps {
     pub(crate) model_policy: Arc<ModelPolicy>,
     /// Main agent only, so it stays off [`AgentSeed`], which subagents see.
     pub(crate) host_prompt: Arc<HostPrompt>,
+    pub(crate) acp_agent: Option<AcpAgentConfig>,
+    pub(crate) acp_models: Option<AcpModelBridge>,
 }
 
 impl AgentDeps {
@@ -95,6 +101,7 @@ pub(crate) struct AgentHandles {
     pub(crate) history: SharedMessages,
     pub(crate) deps: AgentDeps,
     pub(crate) queue: QueueSender,
+    acp_cmd_tx: Option<UnboundedSender<AcpCommand>>,
     cancels: Arc<RunCancels>,
     subagent_cancels: Arc<CancelMap<String>>,
     mailbox: SessionMailbox,
@@ -166,6 +173,12 @@ impl AgentHandles {
     pub(crate) fn send_mcp(&self, cmd: McpCommand) {
         if let Some(ref h) = self.deps.mcp_handle {
             h.send(cmd);
+        }
+    }
+
+    pub(crate) fn set_acp_model(&self, model_id: String) {
+        if let Some(ref tx) = self.acp_cmd_tx {
+            let _ = tx.send(AcpCommand::SetModel(model_id));
         }
     }
 
@@ -280,32 +293,49 @@ fn spawn_agent_internal(
     let subagent_cancels: Arc<CancelMap<String>> = Arc::new(CancelMap::new());
     let mailbox = SessionMailbox::register(resumed.id.id());
 
-    let provider = Arc::clone(&seed.model_slot.load().provider);
+    let ends = LoopEnds {
+        shared_history: Arc::clone(&shared_history),
+        agent_tx: agent_tx.clone(),
+        answer_rx,
+        queue: Arc::new(queue_rx),
+        notify_rx,
+        cancels: Arc::clone(&cancels),
+        mailbox: mailbox.clone(),
+        subagent_cancels: Arc::clone(&subagent_cancels),
+    };
 
-    let agent_loop = AgentLoop::new(
-        seed,
-        resumed,
-        LoopEnds {
-            shared_history: Arc::clone(&shared_history),
-            agent_tx: agent_tx.clone(),
-            answer_rx,
-            queue: Arc::new(queue_rx),
-            notify_rx,
-            cancels: Arc::clone(&cancels),
-            mailbox: mailbox.clone(),
-            subagent_cancels: Arc::clone(&subagent_cancels),
-        },
-        lua_handle,
-        Arc::clone(&deps.host_prompt),
-    );
-    let task = AbortOnDropHandle::new(tokio::spawn(async move {
-        // A loop respawned after a login runs on the new credentials from
-        // its first request on.
-        if reload_auth && let Err(e) = provider.reload_auth().await {
-            warn!(error = %e, "failed to reload auth, continuing with existing credentials");
-        }
-        agent_loop.run().await;
-    }));
+    let (acp_cmd_tx, task) = if let Some(acp_config) = deps.acp_agent.clone() {
+        let (cmd_tx, cmd_rx) = unbounded_channel();
+        let acp_loop = AcpLoop::new(
+            acp_config,
+            ends,
+            cmd_rx,
+            deps.acp_models.clone(),
+            Arc::clone(&seed.permissions),
+        );
+        let handle = AbortOnDropHandle::new(tokio::spawn(async move {
+            acp_loop.run().await;
+        }));
+        (Some(cmd_tx), handle)
+    } else {
+        let provider = Arc::clone(&seed.model_slot.load().provider);
+        let agent_loop = AgentLoop::new(
+            seed,
+            resumed,
+            ends,
+            lua_handle,
+            Arc::clone(&deps.host_prompt),
+        );
+        let handle = AbortOnDropHandle::new(tokio::spawn(async move {
+            // A loop respawned after a login runs on the new credentials from
+            // its first request on.
+            if reload_auth && let Err(e) = provider.reload_auth().await {
+                warn!(error = %e, "failed to reload auth, continuing with existing credentials");
+            }
+            agent_loop.run().await;
+        }));
+        (None, handle)
+    };
 
     AgentHandles {
         agent_rx,
@@ -314,6 +344,7 @@ fn spawn_agent_internal(
         history: shared_history,
         deps,
         queue: queue_tx,
+        acp_cmd_tx,
         cancels,
         subagent_cancels,
         mailbox,
@@ -431,6 +462,8 @@ mod tests {
             timeouts: Timeouts::default(),
             model_policy: Arc::new(ModelPolicy::default()),
             host_prompt: Arc::default(),
+            acp_agent: None,
+            acp_models: None,
         }
     }
 
