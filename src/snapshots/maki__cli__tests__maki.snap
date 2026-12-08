@@ -112,8 +112,8 @@ Options:
       --background-timeout <SECS>
           How long --print, SDK mode and --exit-on-done stay up for background tasks once their input ends. Each result that comes back in time wakes the model for another turn. Tasks still running after this are stopped. Unset: --print and SDK mode run with background tasks off, so every tool call blocks until it finishes and a result means the work is done, while --exit-on-done waits 600. 0 turns them off for ACP as well. At most a week
 
-      --acp-agent <CMD>
-          Run TUI as an ACP client connected to an external agent command (e.g. "agy acp")
+      --acp-agent <AGENT>
+          Run TUI as an ACP client connected to an external agent (presets: agy, claude, codex, mistral, grok, opencode, opencode2; or any command)
 
   -h, --help
           Print help

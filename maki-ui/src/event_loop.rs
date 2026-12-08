@@ -8,10 +8,10 @@
 //! it wakes the moment any of them has something and never blocks a worker:
 //! it runs under `block_on` on the main thread.
 
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::future::{pending, ready};
 use std::mem;
-use std::sync::{Arc, Weak};
+use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
 
 use arc_swap::{ArcSwap, ArcSwapOption};
@@ -65,8 +65,8 @@ use tracing::{debug, info, warn};
 
 use crate::agent::model_slots::Landed;
 use crate::agent::{
-    ACP_PROVIDER_SLUG, AcpAgentConfig, AcpModelBridge, AgentDeps, AgentHandles, ModelSlot,
-    ModelSlots, Respawn,
+    ACP_PROVIDER_SLUG, AcpAgentConfig, AcpModelBridge, AcpSessionStart, AgentDeps, AgentHandles,
+    ModelSlot, ModelSlots, Respawn,
     shared_queue::{Compaction, QueueItem, QueuedInput},
 };
 use crate::app::mode::Mode;
@@ -97,6 +97,10 @@ const DRAIN_BUDGET: usize = 256;
 const AGENT_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(3);
 const DELETE_FOCUSED_ERR: &str = "cannot delete the focused session";
 const NOT_LIVE_ERR: &str = "session not live";
+const ACP_SESSION_LIST_TIMEOUT: Duration = Duration::from_secs(10);
+const ACP_DEFAULT_SESSION_TITLE: &str = "ACP session";
+const ACP_DELETE_UNSUPPORTED_ERR: &str = "deleting stored ACP sessions is not supported";
+const ACP_LIST_UNAVAILABLE_ERR: &str = "ACP agent unavailable";
 const PACK_PREPARING: &str = "Checking packages...";
 const PACK_BUSY_ERR: &str = "a package command is already running";
 const UNKNOWN_MODE_ERR: &str = "unknown mode; expected \"build\" or \"plan\"";
@@ -113,6 +117,7 @@ const RESTART_FOR_BACKGROUND: &str =
 pub(crate) struct ShutdownReport {
     pub exit: ExitRequest,
     pub tabs: Vec<OpenSession>,
+    pub acp_sessions: Vec<Option<String>>,
     pub focused: usize,
     /// Sessions whose transcript never reached disk. The caller prints them
     /// after dropping the terminal guard, so the line is not lost with the
@@ -161,6 +166,7 @@ pub struct EventLoopParams {
     pub handed_over: Vec<SessionMailbox>,
     pub host_prompt: HostPrompt,
     pub acp_agent: Option<AcpAgentConfig>,
+    pub acp_sessions: Vec<AcpSessionStart>,
 }
 
 /// A waiting session carries what it waits on, so the two cannot disagree,
@@ -291,6 +297,32 @@ impl SessionStatus {
             Self::Working | Self::Idle => None,
         }
     }
+}
+
+/// One entry of `maki.session.live()` in ACP mode.
+fn acp_live_entry(rt: &SessionRuntime, focused: bool) -> serde_json::Value {
+    let app = &rt.app;
+    let session = &app.state.session;
+    let status = SessionStatus::of(app);
+    let id = rt
+        .handles
+        .acp_session_id()
+        .unwrap_or_else(|| session.id.to_string());
+    let title = rt
+        .handles
+        .acp_session_title()
+        .filter(|t| !t.is_empty())
+        .or_else(|| (!session.title.is_empty()).then(|| session.title.clone()))
+        .unwrap_or_else(|| ACP_DEFAULT_SESSION_TITLE.to_owned());
+    json!({
+        "id": id,
+        "title": title,
+        "status": status.as_str(),
+        "attention": status.attention().map(Attention::message),
+        "resumable": app.chats[0].message_count() > 0,
+        "updated_at": session.updated_at,
+        "focused": focused,
+    })
 }
 
 /// One entry of `maki.session.live()`.
@@ -530,6 +562,15 @@ struct SpawnCtx {
 
 impl SpawnCtx {
     fn spawn_runtime(&self, open: OpenSession, slot: Arc<ModelSlot>) -> SessionRuntime {
+        self.spawn_runtime_with_acp(open, slot, AcpSessionStart::New)
+    }
+
+    fn spawn_runtime_with_acp(
+        &self,
+        open: OpenSession,
+        slot: Arc<ModelSlot>,
+        acp_start: AcpSessionStart,
+    ) -> SessionRuntime {
         let session = &open.session;
         let resumed = !session.messages().is_empty();
         let permissions = Arc::new(self.permissions.fork());
@@ -558,6 +599,7 @@ impl SpawnCtx {
                 host_prompt: Arc::clone(&self.host_prompt),
                 acp_agent: self.acp_agent.clone(),
                 acp_models: self.acp_models.clone(),
+                acp_start,
             },
         );
         let mut app = App::new(
@@ -682,6 +724,7 @@ pub(crate) struct EventLoop<'t> {
     /// Writes to sessions no tab has open, which shutdown waits for like it
     /// waits for the storage writer.
     stored_writes: TaskTracker,
+    acp_known_titles: Arc<Mutex<HashMap<String, String>>>,
     /// Whether the cwd was gone last frame, so the flash shows once per loss.
     cwd_lost: bool,
     _model_fetch_task: AbortOnDropHandle<()>,
@@ -979,6 +1022,7 @@ impl<'t> EventLoop<'t> {
             handed_over,
             host_prompt,
             acp_agent,
+            acp_sessions,
         } = params;
         // Apply the config theme before the warmup thread spawns, or warmup
         // could bake the syntax palette from the old theme. It is not
@@ -1074,9 +1118,11 @@ impl<'t> EventLoop<'t> {
 
         let mut runtimes: Vec<SessionRuntime> = sessions
             .into_iter()
-            .map(|open| {
+            .enumerate()
+            .map(|(i, open)| {
                 let (slot, reason) = slots.get_or_fallback(&open.session.model);
-                let mut rt = ctx.spawn_runtime(open, slot);
+                let start = acp_sessions.get(i).cloned().unwrap_or(AcpSessionStart::New);
+                let mut rt = ctx.spawn_runtime_with_acp(open, slot, start);
                 if let Some(reason) = reason {
                     rt.app.flash(reason);
                 }
@@ -1131,6 +1177,7 @@ impl<'t> EventLoop<'t> {
             queued_focus: VecDeque::new(),
             waiting: SlotWaiters::default(),
             stored_writes: TaskTracker::new(),
+            acp_known_titles: Arc::new(Mutex::new(HashMap::new())),
             cwd_lost: false,
             _model_fetch_task: bg.task,
         })
@@ -1766,12 +1813,110 @@ impl<'t> EventLoop<'t> {
         }));
     }
 
+    fn acp_position(&self, id: &str) -> Option<usize> {
+        self.sessions
+            .iter()
+            .position(|rt| rt.handles.acp_session_id().as_deref() == Some(id))
+            .or_else(|| parse_session_id(id).ok().and_then(|mid| self.position(mid)))
+    }
+
+    fn list_acp_sessions(&self, reply_tx: oneshot::Sender<UiReply>) {
+        let cwd = std::env::current_dir().unwrap_or_else(|_| ".".into());
+        let target = self
+            .sessions
+            .iter()
+            .find(|rt| SessionStatus::of(&rt.app) == SessionStatus::Idle)
+            .unwrap_or(&self.sessions[self.focused]);
+        let Some(rx) = target.handles.list_acp_sessions(Some(cwd)) else {
+            let _ = reply_tx.send(Err(ACP_LIST_UNAVAILABLE_ERR.into()));
+            return;
+        };
+        let known_titles = Arc::clone(&self.acp_known_titles);
+        tokio::spawn(async move {
+            let reply = match timeout(ACP_SESSION_LIST_TIMEOUT, rx).await {
+                Ok(Ok(Ok(items))) => {
+                    if let Ok(mut guard) = known_titles.lock() {
+                        for item in &items {
+                            if let Some(ref title) = item.title {
+                                guard.insert(item.id.clone(), title.clone());
+                            }
+                        }
+                    }
+                    let list: Vec<_> = items
+                        .into_iter()
+                        .map(|item| {
+                            json!({
+                                "id": item.id,
+                                "title": item.title.unwrap_or_else(|| ACP_DEFAULT_SESSION_TITLE.to_owned()),
+                                "updated_at": item.updated_at,
+                                "cwd": item.cwd.unwrap_or_default(),
+                                "model": "",
+                            })
+                        })
+                        .collect();
+                    Ok(json!(list))
+                }
+                Ok(Ok(Err(err))) => Err(err),
+                Ok(Err(_)) => Err(ACP_LIST_UNAVAILABLE_ERR.into()),
+                Err(_) => Err("ACP session/list timed out".into()),
+            };
+            let _ = reply_tx.send(reply);
+        });
+    }
+
+    fn focus_acp_session(&mut self, id: String, reply_tx: oneshot::Sender<UiReply>) {
+        if let Some(i) = self.acp_position(&id) {
+            self.set_focused(i);
+            let _ = reply_tx.send(Ok(json!(true)));
+            return;
+        }
+        let cwd = std::env::current_dir()
+            .unwrap_or_else(|_| ".".into())
+            .to_string_lossy()
+            .into_owned();
+        let slot = self.sessions[self.focused].slot.load_full();
+        let mut open = OpenSession::fresh(&slot.model.spec(), &cwd, &self.ctx.storage);
+        if let Some(title) = self
+            .acp_known_titles
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&id)
+            .cloned()
+        {
+            open.session.set_title(title);
+        }
+        let rt = self
+            .ctx
+            .spawn_runtime_with_acp(open, slot, AcpSessionStart::Load(id));
+        let replace_focused = {
+            let cur = &self.sessions[self.focused];
+            SessionStatus::of(&cur.app) == SessionStatus::Idle
+                && cur.app.chats[0].message_count() == 0
+        };
+        if replace_focused {
+            let old = mem::replace(&mut self.sessions[self.focused], rt);
+            self.ctx
+                .lua_event_handle
+                .end_session(old.id(), SessionEndReason::Delete);
+            old.handles.cancel_all();
+        } else {
+            let idx = self.push_runtime(rt);
+            self.set_focused(idx);
+        }
+        let _ = reply_tx.send(Ok(json!(true)));
+    }
+
     /// `List` replies from a background task (the scan can be slow); every
     /// other request is answered synchronously by the event loop, which owns
     /// the live runtimes.
     fn handle_session_request(&mut self, req: SessionRequest, reply_tx: oneshot::Sender<UiReply>) {
+        let acp_mode = self.ctx.acp_agent.is_some();
         match req {
             SessionRequest::List => {
+                if acp_mode {
+                    self.list_acp_sessions(reply_tx);
+                    return;
+                }
                 let storage = self.ctx.storage.clone();
                 spawn_blocking(move || {
                     let cwd = std::env::current_dir().unwrap_or_default();
@@ -1785,6 +1930,23 @@ impl<'t> EventLoop<'t> {
             // flushes, so the loop never blocks on disk and a queued save
             // cannot resurrect the files.
             SessionRequest::Delete { id } => {
+                if acp_mode {
+                    let Some(i) = self.acp_position(&id) else {
+                        let _ = reply_tx.send(Err(ACP_DELETE_UNSUPPORTED_ERR.into()));
+                        return;
+                    };
+                    if i == self.focused {
+                        let _ = reply_tx.send(Err(DELETE_FOCUSED_ERR.into()));
+                        return;
+                    }
+                    let rt = self.remove_runtime(i);
+                    self.ctx
+                        .lua_event_handle
+                        .end_session(rt.id(), SessionEndReason::Delete);
+                    rt.handles.cancel_all();
+                    let _ = reply_tx.send(Ok(json!(true)));
+                    return;
+                }
                 let id = match parse_session_id(&id) {
                     Ok(id) => id,
                     Err(e) => {
@@ -1819,15 +1981,39 @@ impl<'t> EventLoop<'t> {
                     .sessions
                     .iter()
                     .enumerate()
-                    .map(|(i, rt)| live_entry(&rt.app, i == self.focused))
+                    .map(|(i, rt)| {
+                        if acp_mode {
+                            acp_live_entry(rt, i == self.focused)
+                        } else {
+                            live_entry(&rt.app, i == self.focused)
+                        }
+                    })
                     .collect();
                 let _ = reply_tx.send(Ok(json!(list)));
             }
             SessionRequest::Current => {
-                let _ = reply_tx.send(Ok(json!(self.sessions[self.focused].id())));
+                if acp_mode {
+                    let current = self.sessions[self.focused]
+                        .handles
+                        .acp_session_id()
+                        .unwrap_or_else(|| self.sessions[self.focused].id().to_string());
+                    let _ = reply_tx.send(Ok(json!(current)));
+                } else {
+                    let _ = reply_tx.send(Ok(json!(self.sessions[self.focused].id())));
+                }
             }
             // A stored session is read from disk, off the loop like `List`.
             SessionRequest::Read { id } => {
+                if acp_mode {
+                    let idx = match id.as_deref() {
+                        None => Ok(self.focused),
+                        Some(raw) => self
+                            .acp_position(raw)
+                            .ok_or_else(|| format!("{NOT_LIVE_ERR}: {raw}")),
+                    };
+                    let _ = reply_tx.send(idx.map(|i| self.session_snapshot_json(i)));
+                    return;
+                }
                 let id = match id.as_deref().map(parse_session_id).transpose() {
                     Ok(id) => id,
                     Err(e) => {
@@ -1857,6 +2043,9 @@ impl<'t> EventLoop<'t> {
             SessionRequest::Prompt { id, text } => {
                 let idx = match id {
                     None => Ok(self.focused),
+                    Some(id) if acp_mode => self
+                        .acp_position(&id)
+                        .ok_or_else(|| format!("{NOT_LIVE_ERR}: {id}")),
                     Some(id) => parse_session_id(&id).and_then(|id| {
                         self.position(id)
                             .ok_or_else(|| format!("{NOT_LIVE_ERR}: {id}"))
@@ -1864,18 +2053,31 @@ impl<'t> EventLoop<'t> {
                 };
                 let _ = reply_tx.send(idx.and_then(|idx| self.submit_text(idx, text)));
             }
-            SessionRequest::Focus { id } => match parse_session_id(&id) {
-                Ok(id) => self.focus_session(id, reply_tx),
-                Err(e) => {
-                    let _ = reply_tx.send(Err(e));
+            SessionRequest::Focus { id } => {
+                if acp_mode {
+                    self.focus_acp_session(id, reply_tx);
+                    return;
                 }
-            },
+                match parse_session_id(&id) {
+                    Ok(id) => self.focus_session(id, reply_tx),
+                    Err(e) => {
+                        let _ = reply_tx.send(Err(e));
+                    }
+                }
+            }
             // Resolved by id like the rest: a plan form row asking for build
             // mode fires for the session whose plan landed, which may be in
             // the background.
             SessionRequest::SetMode { id, mode } => {
                 let reply = parse_mode(&mode).and_then(|mode| {
-                    let idx = self.resolve_session_index(id.as_deref())?;
+                    let idx = if acp_mode {
+                        match id.as_deref() {
+                            None => Ok(self.focused),
+                            Some(raw) => self.acp_position(raw).ok_or_else(|| NOT_LIVE_ERR.into()),
+                        }
+                    } else {
+                        self.resolve_session_index(id.as_deref())
+                    }?;
                     self.sessions[idx].app.set_mode(mode);
                     Ok(json!(true))
                 });
@@ -1883,6 +2085,15 @@ impl<'t> EventLoop<'t> {
             }
             SessionRequest::SetTitle { id, title } => {
                 let title = normalize_title(&title);
+                if acp_mode {
+                    if let Some(i) = self.acp_position(&id) {
+                        self.sessions[i].app.state.session_mut().set_title(title);
+                        let _ = reply_tx.send(Ok(json!(true)));
+                    } else {
+                        let _ = reply_tx.send(Err(format!("{NOT_LIVE_ERR}: {id}")));
+                    }
+                    return;
+                }
                 let id = match parse_session_id(&id) {
                     Ok(id) => id,
                     Err(e) => {
@@ -2889,6 +3100,7 @@ impl<'t> EventLoop<'t> {
         }
         let kill_mcp_ms = lap();
         let mut tabs = Vec::with_capacity(self.sessions.len());
+        let mut acp_sessions = Vec::with_capacity(self.sessions.len());
         let mut mailboxes = Vec::with_capacity(self.sessions.len());
         let mut agent_tasks = Vec::with_capacity(self.sessions.len());
         for rt in self.sessions.drain(..) {
@@ -2896,6 +3108,10 @@ impl<'t> EventLoop<'t> {
                 mut app, handles, ..
             } = rt;
             app.checkpoint_now();
+            let acp_id = (app.chats[0].message_count() > 0)
+                .then(|| handles.acp_session_id())
+                .flatten();
+            acp_sessions.push(acp_id);
             // `app` drops at the end of this iteration, closing the
             // channels the agent loop waits on, so `join_all` can finish.
             tabs.push(OpenSession {
@@ -2940,6 +3156,7 @@ impl<'t> EventLoop<'t> {
         ShutdownReport {
             exit,
             tabs,
+            acp_sessions,
             focused: self.focused,
             unsaved,
             mailboxes,

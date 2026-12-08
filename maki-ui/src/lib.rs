@@ -112,7 +112,7 @@ pub fn terminal_width() -> Option<u16> {
     crossterm::terminal::size().ok().map(|(w, _)| w)
 }
 
-pub use agent::AcpAgentConfig;
+pub use agent::{AcpAgentConfig, AcpSessionStart};
 pub use event_loop::EventLoopParams;
 
 /// How a UI generation ended. On `Reload`, each tab carries its in-memory
@@ -121,11 +121,12 @@ pub use event_loop::EventLoopParams;
 /// and their mailboxes, which go back in as `EventLoopParams::handed_over`.
 pub enum RunOutcome {
     Exit {
-        session_id: Option<MakiId>,
+        session_id: Option<String>,
         code: i32,
     },
     Reload {
         tabs: Vec<OpenSession>,
+        acp_sessions: Vec<Option<String>>,
         focused: usize,
         pack: Option<PackPlan>,
         mailboxes: Vec<SessionMailbox>,
@@ -146,6 +147,7 @@ pub async fn run(params: EventLoopParams, initial_prompt: Option<String>) -> Res
     let event_loop::ShutdownReport {
         exit,
         tabs,
+        acp_sessions,
         focused,
         unsaved,
         mailboxes,
@@ -156,21 +158,24 @@ pub async fn run(params: EventLoopParams, initial_prompt: Option<String>) -> Res
     Ok(match exit {
         components::ExitRequest::Reload => RunOutcome::Reload {
             tabs,
+            acp_sessions,
             focused,
             pack: None,
             mailboxes,
         },
         components::ExitRequest::Pack(request) => RunOutcome::Reload {
             tabs,
+            acp_sessions,
             focused,
             pack: Some(request),
             mailboxes,
         },
         exit => {
-            let session_id = tabs
-                .get(focused)
-                .filter(|tab| app::session_has_content(&tab.session))
-                .map(|tab| tab.session.id);
+            let session_id = acp_sessions.get(focused).cloned().flatten().or_else(|| {
+                tabs.get(focused)
+                    .filter(|tab| app::session_has_content(&tab.session))
+                    .map(|tab| tab.session.id.to_string())
+            });
             let started = Instant::now();
             drop(tabs);
             tracing::info!(

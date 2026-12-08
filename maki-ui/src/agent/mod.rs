@@ -5,6 +5,7 @@ mod run_cancels;
 pub(crate) mod shared_queue;
 
 use std::mem;
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -22,6 +23,7 @@ use maki_storage::id::SessionRef;
 use tokio::sync::mpsc::UnboundedReceiver;
 use tokio::sync::mpsc::UnboundedSender;
 use tokio::sync::mpsc::unbounded_channel;
+use tokio::sync::oneshot;
 
 use self::run_cancels::RunCancels;
 use maki_providers::{Message, Timeouts};
@@ -30,9 +32,9 @@ use tracing::{info, warn};
 
 use crate::app::App;
 
-pub use self::acp_loop::AcpAgentConfig;
-use self::acp_loop::AcpLoop;
-pub(crate) use self::acp_loop::{ACP_PROVIDER_SLUG, AcpCommand, AcpModelBridge};
+pub(crate) use self::acp_loop::{ACP_PROVIDER_SLUG, AcpCommand, AcpModelBridge, AcpSessionInfo};
+pub use self::acp_loop::{AcpAgentConfig, AcpSessionStart};
+use self::acp_loop::{AcpLoop, AcpSessionMeta};
 use self::agent_loop::{AgentLoop, LoopEnds};
 pub(crate) use self::model_slots::ModelSlots;
 pub(crate) use self::shared_queue::{QueueSender, QueuedMessage};
@@ -61,6 +63,7 @@ pub(crate) struct AgentDeps {
     pub(crate) host_prompt: Arc<HostPrompt>,
     pub(crate) acp_agent: Option<AcpAgentConfig>,
     pub(crate) acp_models: Option<AcpModelBridge>,
+    pub(crate) acp_start: AcpSessionStart,
 }
 
 impl AgentDeps {
@@ -102,6 +105,7 @@ pub(crate) struct AgentHandles {
     pub(crate) deps: AgentDeps,
     pub(crate) queue: QueueSender,
     acp_cmd_tx: Option<UnboundedSender<AcpCommand>>,
+    acp_meta: AcpSessionMeta,
     cancels: Arc<RunCancels>,
     subagent_cancels: Arc<CancelMap<String>>,
     mailbox: SessionMailbox,
@@ -182,6 +186,28 @@ impl AgentHandles {
         }
     }
 
+    pub(crate) fn acp_session_id(&self) -> Option<String> {
+        self.acp_meta.id()
+    }
+
+    pub(crate) fn acp_session_title(&self) -> Option<String> {
+        self.acp_meta.title()
+    }
+
+    pub(crate) fn list_acp_sessions(
+        &self,
+        cwd: Option<PathBuf>,
+    ) -> Option<oneshot::Receiver<Result<Vec<AcpSessionInfo>, String>>> {
+        let tx = self.acp_cmd_tx.as_ref()?;
+        let (reply_tx, reply_rx) = oneshot::channel();
+        tx.send(AcpCommand::ListSessions {
+            cwd,
+            reply: reply_tx,
+        })
+        .ok()?;
+        Some(reply_rx)
+    }
+
     pub(crate) fn mailbox(&self) -> &SessionMailbox {
         &self.mailbox
     }
@@ -216,6 +242,8 @@ impl AgentHandles {
             tool_output_lines,
             &app.permissions,
         );
+        let mut respawn_deps = self.deps.clone();
+        respawn_deps.acp_start = AcpSessionStart::New;
         let new = spawn_agent_internal(
             (
                 self.agent_tx.clone(),
@@ -224,7 +252,7 @@ impl AgentHandles {
             seed,
             resumed,
             app.lua_event_handle.clone(),
-            self.deps.clone(),
+            respawn_deps,
             true,
         );
         let old = mem::replace(self, new);
@@ -304,6 +332,7 @@ fn spawn_agent_internal(
         subagent_cancels: Arc::clone(&subagent_cancels),
     };
 
+    let acp_meta = AcpSessionMeta::default();
     let (acp_cmd_tx, task) = if let Some(acp_config) = deps.acp_agent.clone() {
         let (cmd_tx, cmd_rx) = unbounded_channel();
         let acp_loop = AcpLoop::new(
@@ -312,6 +341,8 @@ fn spawn_agent_internal(
             cmd_rx,
             deps.acp_models.clone(),
             Arc::clone(&seed.permissions),
+            acp_meta.clone(),
+            deps.acp_start.clone(),
         );
         let handle = AbortOnDropHandle::new(tokio::spawn(async move {
             acp_loop.run().await;
@@ -345,6 +376,7 @@ fn spawn_agent_internal(
         deps,
         queue: queue_tx,
         acp_cmd_tx,
+        acp_meta,
         cancels,
         subagent_cancels,
         mailbox,
@@ -464,6 +496,7 @@ mod tests {
             host_prompt: Arc::default(),
             acp_agent: None,
             acp_models: None,
+            acp_start: AcpSessionStart::New,
         }
     }
 

@@ -16,7 +16,7 @@ use maki_lua::{InitFiles, Interaction, PackPlan, PackReport, PluginHost};
 use maki_providers::ModelPricing;
 use maki_providers::model::Model;
 use maki_storage::StateDir;
-use maki_ui::{AcpAgentConfig, OpenSession, RunOutcome};
+use maki_ui::{AcpAgentConfig, AcpSessionStart, OpenSession, RunOutcome};
 
 use crate::cli::Cli;
 use crate::provider_scripts;
@@ -403,7 +403,18 @@ pub async fn run(mut cli: Cli, mut legacy_notice: Option<String>) -> Result<()> 
     // cannot pick different sessions, different ids or a different cwd to look
     // in, and all three report the same start to telemetry.
     let cwd_str = cwd.to_string_lossy().into_owned();
-    let resolved = resume::resolve(&cli, &cwd_str, &storage)?;
+    let (resolved, mut acp_sessions) = if stack.acp_agent.is_some() {
+        let start = if let Some(ref id) = cli.resume {
+            AcpSessionStart::Load(id.clone())
+        } else if cli.continue_session {
+            AcpSessionStart::ContinueLatest
+        } else {
+            AcpSessionStart::New
+        };
+        (Resolved::fresh(&storage), vec![start])
+    } else {
+        (resume::resolve(&cli, &cwd_str, &storage)?, Vec::new())
+    };
     setup::report_session_start(resolved.start_type, Some(&resolved.id));
 
     if cli.is_sdk_mode() {
@@ -544,6 +555,7 @@ pub async fn run(mut cli: Cli, mut legacy_notice: Option<String>) -> Result<()> 
                 handed_over: std::mem::take(&mut handed_over),
                 host_prompt: cli.host_prompt(),
                 acp_agent: stack.acp_agent.clone(),
+                acp_sessions: std::mem::take(&mut acp_sessions),
             },
             initial_prompt.take(),
         )
@@ -554,10 +566,22 @@ pub async fn run(mut cli: Cli, mut legacy_notice: Option<String>) -> Result<()> 
             RunOutcome::Exit { session_id, code } => {
                 if let Some(session_id) = session_id {
                     let argv0 = env::args_os().next().unwrap_or_default();
-                    eprintln!(
-                        "Resume session:\n\n  {} -r {session_id}",
-                        argv0.to_string_lossy()
-                    );
+                    if let Some(ref acp_cmd) = cli.acp_agent {
+                        let agent_arg = if acp_cmd.contains(char::is_whitespace) {
+                            format!("{acp_cmd:?}")
+                        } else {
+                            acp_cmd.clone()
+                        };
+                        eprintln!(
+                            "Resume session:\n\n  {} --acp-agent {agent_arg} -r {session_id}",
+                            argv0.to_string_lossy()
+                        );
+                    } else {
+                        eprintln!(
+                            "Resume session:\n\n  {} -r {session_id}",
+                            argv0.to_string_lossy()
+                        );
+                    }
                 }
                 let started = Instant::now();
                 drop(stack);
@@ -576,6 +600,7 @@ pub async fn run(mut cli: Cli, mut legacy_notice: Option<String>) -> Result<()> 
             }
             RunOutcome::Reload {
                 tabs: reloaded,
+                acp_sessions: reloaded_acp,
                 focused: f,
                 pack,
                 mailboxes,
@@ -600,10 +625,15 @@ pub async fn run(mut cli: Cli, mut legacy_notice: Option<String>) -> Result<()> 
                 )
                 .await?;
                 tabs = reloaded;
+                acp_sessions = reloaded_acp
+                    .into_iter()
+                    .map(|id| id.map_or(AcpSessionStart::New, AcpSessionStart::Load))
+                    .collect();
                 if tabs.is_empty() {
                     let replacement = Resolved::fresh(&storage);
                     setup::report_session_start(replacement.start_type, Some(&replacement.id));
                     tabs.push(replacement.into_session(&new_stack.model.spec(), &cwd_str));
+                    acp_sessions = vec![AcpSessionStart::New];
                 }
                 stack = new_stack;
                 if let Some(report) = pack_report {

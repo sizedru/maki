@@ -1,3 +1,4 @@
+use std::cmp::Reverse;
 use std::collections::{HashMap, VecDeque};
 use std::env;
 use std::io;
@@ -6,21 +7,25 @@ use std::process::Stdio;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use agent_client_protocol_schema::ProtocolVersion;
 use agent_client_protocol_schema::v1::{
-    CancelNotification, ClientCapabilities, ContentBlock, Diff, Error as AcpError, ErrorCode,
-    ImageContent, Implementation, InitializeRequest, NewSessionRequest, NewSessionResponse,
-    PermissionOption, PermissionOptionId, PermissionOptionKind, Plan, PlanEntryStatus,
-    PromptRequest, PromptResponse, RequestId, RequestPermissionOutcome, RequestPermissionRequest,
-    RequestPermissionResponse, Response, SelectedPermissionOutcome, SessionConfigId,
-    SessionConfigKind, SessionConfigOption, SessionConfigOptionCategory, SessionConfigOptionValue,
-    SessionConfigSelectOptions, SessionId, SessionModeId, SessionNotification, SessionUpdate,
-    SetSessionConfigOptionRequest, SetSessionConfigOptionResponse, SetSessionModeRequest,
-    StopReason, TextContent, ToolCall, ToolCallContent, ToolCallStatus, ToolCallUpdate, ToolKind,
+    AgentCapabilities, CancelNotification, ClientCapabilities, ContentBlock, Diff,
+    Error as AcpError, ErrorCode, ImageContent, Implementation, InitializeRequest,
+    InitializeResponse, ListSessionsRequest, ListSessionsResponse, LoadSessionRequest,
+    LoadSessionResponse, NewSessionRequest, NewSessionResponse, PermissionOption,
+    PermissionOptionId, PermissionOptionKind, Plan, PlanEntryStatus, PromptRequest, PromptResponse,
+    RequestId, RequestPermissionOutcome, RequestPermissionRequest, RequestPermissionResponse,
+    Response, ResumeSessionRequest, ResumeSessionResponse, SelectedPermissionOutcome,
+    SessionConfigId, SessionConfigKind, SessionConfigOption, SessionConfigOptionCategory,
+    SessionConfigOptionValue, SessionConfigSelectOptions, SessionId, SessionModeId,
+    SessionModeState, SessionNotification, SessionUpdate, SetSessionConfigOptionRequest,
+    SetSessionConfigOptionResponse, SetSessionModeRequest, StopReason, TextContent, ToolCall,
+    ToolCallContent, ToolCallStatus, ToolCallUpdate, ToolKind,
 };
+use agent_client_protocol_schema::{MaybeUndefined, ProtocolVersion};
 use arc_swap::ArcSwapOption;
 use color_eyre::Result;
 use color_eyre::eyre::{Context, bail};
+use jiff::Timestamp;
 use maki_agent::permissions::{PermissionAnswer, PermissionManager, TaggedAnswer};
 use maki_agent::{
     AgentEvent, AgentInput, AgentMode, CancelToken, DoneReason, Envelope, EventSender, RunTotals,
@@ -30,12 +35,13 @@ use maki_config::ToolKey;
 use maki_providers::models_cache::ModelList;
 use maki_providers::provider::ProviderStatus;
 use maki_providers::{ContentBlock as MsgContentBlock, TokenUsage};
+use maki_storage::paths::canonicalize_clean;
 use serde::Serialize;
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader, Lines};
 use tokio::process::{Child, Command};
-use tokio::sync::Notify;
 use tokio::sync::mpsc::{Receiver, UnboundedReceiver, UnboundedSender};
+use tokio::sync::{Notify, oneshot};
 use tokio::time::sleep;
 use tokio_util::task::AbortOnDropHandle;
 use tracing::{debug, info, warn};
@@ -48,6 +54,9 @@ const JSONRPC_VERSION: &str = "2.0";
 const CLIENT_NAME: &str = "maki";
 const METHOD_INITIALIZE: &str = "initialize";
 const METHOD_SESSION_NEW: &str = "session/new";
+const METHOD_SESSION_LOAD: &str = "session/load";
+const METHOD_SESSION_RESUME: &str = "session/resume";
+const METHOD_SESSION_LIST: &str = "session/list";
 const METHOD_SESSION_PROMPT: &str = "session/prompt";
 const METHOD_SESSION_CANCEL: &str = "session/cancel";
 const METHOD_SESSION_UPDATE: &str = "session/update";
@@ -57,12 +66,33 @@ const METHOD_REQUEST_PERMISSION: &str = "session/request_permission";
 const MODEL_CONFIG_ID: &str = "model";
 pub(crate) const ACP_PROVIDER_SLUG: &str = "acp";
 const ACP_LABEL_PREFIX: &str = "acp:";
+const REPLAY_RUN_ID: u64 = 0;
 const WRAPPER_RUNNERS: &[&str] = &["npx", "bunx", "uvx", "pnpx", "node", "python", "python3"];
+const ACP_AGENT_PRESETS: &[(&str, &str)] = &[
+    ("agy", "agy acp"),
+    ("antigravity", "agy acp"),
+    ("claude", "npx -y @agentclientprotocol/claude-agent-acp"),
+    (
+        "claude-code",
+        "npx -y @agentclientprotocol/claude-agent-acp",
+    ),
+    ("codex", "npx -y @agentclientprotocol/codex-acp"),
+    ("mistral", "vibe-acp"),
+    ("vibe", "vibe-acp"),
+    ("grok", "grok agent stdio"),
+    ("opencode", "opencode acp"),
+    ("opencode2", "opencode2 acp"),
+];
 const STDERR_TAIL_LIMIT: usize = 16;
 const CANCEL_GRACE: Duration = Duration::from_secs(5);
 const COMPACT_UNSUPPORTED_NOTICE: &str = "External ACP agent manages its own context compaction.";
 const REFUSAL_ERROR: &str = "ACP agent refused to continue this turn.";
 const CANCEL_TIMEOUT_NOTICE: &str = "ACP agent did not acknowledge cancellation in time.";
+const ACP_RESUME_NO_REPLAY_NOTICE: &str = "Resumed ACP session (agent does not replay history).";
+const ACP_RESUME_UNSUPPORTED_NOTICE: &str =
+    "ACP agent does not support resuming sessions; started a new session.";
+const ACP_NO_SESSIONS_TO_CONTINUE_NOTICE: &str =
+    "No previous ACP session found for this directory; started a new session.";
 const DEFAULT_TOOL_NAME: &str = "tool";
 const READ_TOOL_NAME: &str = "read";
 const LIST_TOOL_NAME: &str = "list";
@@ -91,9 +121,53 @@ pub struct AcpAgentConfig {
     pub model: Option<String>,
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum AcpSessionStart {
+    #[default]
+    New,
+    Load(String),
+    ContinueLatest,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct AcpSessionInfo {
+    pub id: String,
+    pub title: Option<String>,
+    pub updated_at: u64,
+    pub cwd: Option<String>,
+}
+
+#[derive(Clone, Default)]
+pub(crate) struct AcpSessionMeta {
+    id: Arc<ArcSwapOption<String>>,
+    title: Arc<ArcSwapOption<String>>,
+}
+
+impl AcpSessionMeta {
+    pub(crate) fn id(&self) -> Option<String> {
+        self.id.load_full().map(|s| (*s).clone())
+    }
+
+    pub(crate) fn title(&self) -> Option<String> {
+        self.title.load_full().map(|s| (*s).clone())
+    }
+
+    pub(crate) fn set_id(&self, id: String) {
+        self.id.store(Some(Arc::new(id)));
+    }
+
+    pub(crate) fn set_title(&self, title: String) {
+        self.title.store(Some(Arc::new(title)));
+    }
+}
+
 #[derive(Debug)]
 pub(crate) enum AcpCommand {
     SetModel(String),
+    ListSessions {
+        cwd: Option<PathBuf>,
+        reply: oneshot::Sender<Result<Vec<AcpSessionInfo>, String>>,
+    },
 }
 
 #[derive(Clone)]
@@ -138,7 +212,12 @@ impl AcpModelBridge {
 
 impl AcpAgentConfig {
     pub fn parse(command: &str, model: Option<String>) -> Result<Self> {
-        let mut parts = shell_words::split(command).context("parse --acp-agent command")?;
+        let trimmed = command.trim();
+        let resolved = ACP_AGENT_PRESETS
+            .iter()
+            .find_map(|(alias, cmd)| trimmed.eq_ignore_ascii_case(alias).then_some(*cmd))
+            .unwrap_or(trimmed);
+        let mut parts = shell_words::split(resolved).context("parse --acp-agent command")?;
         if parts.is_empty() {
             bail!("--acp-agent command cannot be empty");
         }
@@ -253,7 +332,9 @@ struct AcpSession {
     stderr_tail: Arc<Mutex<VecDeque<String>>>,
     _stderr_task: AbortOnDropHandle<()>,
     _process: Option<Child>,
+    capabilities: AgentCapabilities,
     session_id: SessionId,
+    meta: AcpSessionMeta,
     available_modes: Vec<String>,
     current_mode: Option<String>,
     model_config_id: Option<SessionConfigId>,
@@ -273,6 +354,9 @@ impl AcpSession {
         config: &AcpAgentConfig,
         cwd: PathBuf,
         models: Option<AcpModelBridge>,
+        meta: AcpSessionMeta,
+        start: &AcpSessionStart,
+        replay_tx: &EventSender,
     ) -> Result<Self> {
         let stderr_tail = Arc::new(Mutex::new(VecDeque::with_capacity(STDERR_TAIL_LIMIT)));
         let tail_ref = Arc::clone(&stderr_tail);
@@ -294,7 +378,9 @@ impl AcpSession {
             stderr_tail,
             _stderr_task: stderr_task,
             _process: io.process,
+            capabilities: AgentCapabilities::default(),
             session_id: SessionId::from(String::new()),
+            meta,
             available_modes: Vec::new(),
             current_mode: None,
             model_config_id: None,
@@ -319,29 +405,64 @@ impl AcpSession {
             agent = ?init_result.get("agentInfo"),
             "ACP client initialized"
         );
-
-        let new_req = NewSessionRequest::new(cwd);
-        let new_value = session
-            .call_simple(METHOD_SESSION_NEW, &new_req)
-            .await
-            .context("ACP session/new failed")?;
-        let new_resp: NewSessionResponse =
-            serde_json::from_value(new_value).context("decode ACP session/new response")?;
-        session.session_id = new_resp.session_id;
-
-        if let Some(modes) = new_resp.modes {
-            session.current_mode = Some(modes.current_mode_id.0.to_string());
-            session.available_modes = modes
-                .available_modes
-                .into_iter()
-                .map(|m| m.id.0.to_string())
-                .collect();
+        if let Ok(init_resp) = serde_json::from_value::<InitializeResponse>(init_result) {
+            session.capabilities = init_resp.agent_capabilities;
         }
 
-        if let Some(ref config_options) = new_resp.config_options {
-            session.apply_config_options(config_options);
-        } else if let Some(ref bridge) = session.models {
-            bridge.publish(None, Vec::new());
+        let target = match start {
+            AcpSessionStart::New => None,
+            AcpSessionStart::Load(id) => Some((id.clone(), None)),
+            AcpSessionStart::ContinueLatest => {
+                if session.capabilities.session_capabilities.list.is_some() {
+                    match session.list_sessions(Some(&cwd)).await {
+                        Ok(mut sessions) if !sessions.is_empty() => {
+                            let latest = sessions.remove(0);
+                            Some((latest.id, latest.title))
+                        }
+                        Ok(_) => {
+                            let _ = replay_tx.send(AgentEvent::Notice {
+                                text: ACP_NO_SESSIONS_TO_CONTINUE_NOTICE.into(),
+                            });
+                            None
+                        }
+                        Err(err) => {
+                            warn!(error = %err, "ACP session/list failed during --continue");
+                            let _ = replay_tx.send(AgentEvent::Notice {
+                                text: ACP_NO_SESSIONS_TO_CONTINUE_NOTICE.into(),
+                            });
+                            None
+                        }
+                    }
+                } else {
+                    let _ = replay_tx.send(AgentEvent::Notice {
+                        text: ACP_RESUME_UNSUPPORTED_NOTICE.into(),
+                    });
+                    None
+                }
+            }
+        };
+
+        if let Some((target_id, known_title)) = target {
+            if let Some(title) = known_title {
+                session.meta.set_title(title);
+            }
+            if session.capabilities.load_session {
+                session
+                    .load_existing_session(&target_id, cwd, replay_tx)
+                    .await?;
+            } else if session.capabilities.session_capabilities.resume.is_some() {
+                session.resume_existing_session(&target_id, cwd).await?;
+                let _ = replay_tx.send(AgentEvent::Notice {
+                    text: ACP_RESUME_NO_REPLAY_NOTICE.into(),
+                });
+            } else {
+                let _ = replay_tx.send(AgentEvent::Notice {
+                    text: ACP_RESUME_UNSUPPORTED_NOTICE.into(),
+                });
+                session.create_new_session(cwd).await?;
+            }
+        } else {
+            session.create_new_session(cwd).await?;
         }
 
         if let Some(ref wanted_model) = config.model
@@ -351,6 +472,182 @@ impl AcpSession {
         }
 
         Ok(session)
+    }
+
+    async fn create_new_session(&mut self, cwd: PathBuf) -> Result<()> {
+        let new_req = NewSessionRequest::new(cwd);
+        let new_value = self
+            .call_simple(METHOD_SESSION_NEW, &new_req)
+            .await
+            .context("ACP session/new failed")?;
+        let new_resp: NewSessionResponse =
+            serde_json::from_value(new_value).context("decode ACP session/new response")?;
+        let sid = new_resp.session_id.0.to_string();
+        self.session_id = new_resp.session_id;
+        self.meta.set_id(sid);
+        self.apply_session_setup(new_resp.modes, new_resp.config_options);
+        Ok(())
+    }
+
+    async fn load_existing_session(
+        &mut self,
+        target_id: &str,
+        cwd: PathBuf,
+        replay_tx: &EventSender,
+    ) -> Result<()> {
+        let req = LoadSessionRequest::new(SessionId::from(target_id.to_owned()), cwd);
+        let id = self.alloc_id();
+        self.send_request(id, METHOD_SESSION_LOAD, &req).await?;
+
+        let mut pending_user = String::new();
+        let mut replayed_any = false;
+        let load_value = loop {
+            let line = self.read_line().await?;
+            let Some(msg) = parse_json_line(&line) else {
+                continue;
+            };
+            if let Some(req_id) = incoming_request_id(&msg)
+                && let Some(req_method) = msg.get("method").and_then(Value::as_str)
+            {
+                let _ = self.send_method_not_found(req_id, req_method).await;
+                continue;
+            }
+            if matches_response_id(&msg, id) {
+                break extract_rpc_result(msg, METHOD_SESSION_LOAD)?;
+            }
+            if msg.get("method").and_then(Value::as_str) == Some(METHOD_SESSION_UPDATE) {
+                let params = msg.get("params").cloned().unwrap_or(Value::Null);
+                if let Ok(notif) = serde_json::from_value::<SessionNotification>(params) {
+                    match notif.update {
+                        SessionUpdate::UserMessageChunk(chunk) => {
+                            if let Some(text) = content_block_text(&chunk.content) {
+                                pending_user.push_str(&text);
+                            }
+                        }
+                        other => {
+                            if !pending_user.is_empty() {
+                                let _ = replay_tx.send(AgentEvent::QueueItemConsumed {
+                                    text: std::mem::take(&mut pending_user),
+                                    images: Vec::new(),
+                                });
+                                replayed_any = true;
+                            }
+                            if matches!(
+                                other,
+                                SessionUpdate::AgentMessageChunk(_)
+                                    | SessionUpdate::AgentThoughtChunk(_)
+                                    | SessionUpdate::ToolCall(_)
+                                    | SessionUpdate::ToolCallUpdate(_)
+                                    | SessionUpdate::Plan(_)
+                            ) {
+                                replayed_any = true;
+                            }
+                            self.handle_session_update(other, replay_tx);
+                        }
+                    }
+                }
+            }
+        };
+
+        if !pending_user.is_empty() {
+            let _ = replay_tx.send(AgentEvent::QueueItemConsumed {
+                text: pending_user,
+                images: Vec::new(),
+            });
+            replayed_any = true;
+        }
+
+        let load_resp: LoadSessionResponse =
+            serde_json::from_value(load_value).context("decode ACP session/load response")?;
+        self.session_id = SessionId::from(target_id.to_owned());
+        self.meta.set_id(target_id.to_owned());
+        self.apply_session_setup(load_resp.modes, load_resp.config_options);
+
+        if replayed_any {
+            let _ = replay_tx.send(AgentEvent::Done {
+                usage: TokenUsage::default(),
+                cost: self.cost,
+                list_cost: None,
+                context_size: self.context_size,
+                context_window: self.context_window,
+                num_turns: self.turns,
+                reason: DoneReason::EndTurn,
+            });
+        }
+        Ok(())
+    }
+
+    async fn resume_existing_session(&mut self, target_id: &str, cwd: PathBuf) -> Result<()> {
+        let req = ResumeSessionRequest::new(SessionId::from(target_id.to_owned()), cwd);
+        let value = self
+            .call_simple(METHOD_SESSION_RESUME, &req)
+            .await
+            .context("ACP session/resume failed")?;
+        let resp: ResumeSessionResponse =
+            serde_json::from_value(value).context("decode ACP session/resume response")?;
+        self.session_id = SessionId::from(target_id.to_owned());
+        self.meta.set_id(target_id.to_owned());
+        self.apply_session_setup(resp.modes, resp.config_options);
+        Ok(())
+    }
+
+    fn apply_session_setup(
+        &mut self,
+        modes: Option<SessionModeState>,
+        config_options: Option<Vec<SessionConfigOption>>,
+    ) {
+        if let Some(modes) = modes {
+            self.current_mode = Some(modes.current_mode_id.0.to_string());
+            self.available_modes = modes
+                .available_modes
+                .into_iter()
+                .map(|m| m.id.0.to_string())
+                .collect();
+        }
+        if let Some(ref config_options) = config_options {
+            self.apply_config_options(config_options);
+        } else if let Some(ref bridge) = self.models {
+            bridge.publish(None, Vec::new());
+        }
+    }
+
+    async fn list_sessions(&mut self, filter_cwd: Option<&Path>) -> Result<Vec<AcpSessionInfo>> {
+        if self.capabilities.session_capabilities.list.is_none() {
+            return Ok(Vec::new());
+        }
+        let mut req = ListSessionsRequest::new();
+        if let Some(cwd) = filter_cwd {
+            req = req.cwd(cwd.to_path_buf());
+        }
+        let value = self
+            .call_simple(METHOD_SESSION_LIST, &req)
+            .await
+            .context("ACP session/list failed")?;
+        let resp: ListSessionsResponse =
+            serde_json::from_value(value).context("decode ACP session/list response")?;
+
+        let target_cwd = filter_cwd.map(canonicalize_clean);
+        let mut out: Vec<AcpSessionInfo> = resp
+            .sessions
+            .into_iter()
+            .filter(|s| {
+                target_cwd
+                    .as_ref()
+                    .is_none_or(|wanted| canonicalize_clean(&s.cwd) == *wanted)
+            })
+            .map(|s| AcpSessionInfo {
+                id: s.session_id.0.to_string(),
+                title: s.title.filter(|t| !t.trim().is_empty()),
+                updated_at: s
+                    .updated_at
+                    .as_deref()
+                    .and_then(parse_acp_timestamp)
+                    .unwrap_or(0),
+                cwd: Some(s.cwd.to_string_lossy().into_owned()),
+            })
+            .collect();
+        out.sort_by_key(|s| Reverse(s.updated_at));
+        Ok(out)
     }
 
     fn apply_config_options(&mut self, options: &[SessionConfigOption]) {
@@ -538,6 +835,14 @@ impl AcpSession {
             SessionUpdate::ConfigOptionUpdate(update) => {
                 self.apply_config_options(&update.config_options);
             }
+            SessionUpdate::SessionInfoUpdate(info) => {
+                if let MaybeUndefined::Value(title) = info.title {
+                    let trimmed = title.trim();
+                    if !trimmed.is_empty() {
+                        self.meta.set_title(trimmed.to_owned());
+                    }
+                }
+            }
             _ => {}
         }
     }
@@ -723,6 +1028,8 @@ pub(super) struct AcpLoop {
     cmd_rx: UnboundedReceiver<AcpCommand>,
     models: Option<AcpModelBridge>,
     permissions: Arc<PermissionManager>,
+    meta: AcpSessionMeta,
+    start: AcpSessionStart,
     queue: Arc<QueueReceiver>,
     notify_rx: Receiver<()>,
     cancels: Arc<RunCancels>,
@@ -737,6 +1044,8 @@ impl AcpLoop {
         cmd_rx: UnboundedReceiver<AcpCommand>,
         models: Option<AcpModelBridge>,
         permissions: Arc<PermissionManager>,
+        meta: AcpSessionMeta,
+        start: AcpSessionStart,
     ) -> Self {
         let cwd = env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
         Self::with_spawner(
@@ -745,17 +1054,22 @@ impl AcpLoop {
             cmd_rx,
             models,
             permissions,
+            meta,
+            start,
             cwd,
             Box::new(spawn_process),
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn with_spawner(
         config: AcpAgentConfig,
         ends: LoopEnds,
         cmd_rx: UnboundedReceiver<AcpCommand>,
         models: Option<AcpModelBridge>,
         permissions: Arc<PermissionManager>,
+        meta: AcpSessionMeta,
+        start: AcpSessionStart,
         cwd: PathBuf,
         spawner: Spawner,
     ) -> Self {
@@ -768,6 +1082,8 @@ impl AcpLoop {
             cmd_rx,
             models,
             permissions,
+            meta,
+            start,
             queue: ends.queue,
             notify_rx: ends.notify_rx,
             cancels: ends.cancels,
@@ -778,8 +1094,18 @@ impl AcpLoop {
 
     pub(super) async fn run(mut self) {
         let teardown = self.cancels.teardown().clone();
-        if teardown.race(self.ensure_connected()).await.is_err() {
-            return;
+        match teardown.race(self.ensure_connected()).await {
+            Err(_) => return,
+            Ok(Err(err)) => {
+                let event_tx = EventSender::new(self.agent_tx.clone(), REPLAY_RUN_ID);
+                let _ = event_tx.send(AgentEvent::Error {
+                    message: format!("{err:#}"),
+                    auth: false,
+                    totals: RunTotals::default(),
+                });
+                self.start = AcpSessionStart::New;
+            }
+            Ok(Ok(())) => {}
         }
 
         let mut cmd_open = true;
@@ -834,6 +1160,19 @@ impl AcpLoop {
                     warn!(error = %err, model = %model_id, "ACP model switch failed");
                 }
             }
+            AcpCommand::ListSessions { cwd, reply } => {
+                let res = match self.ensure_connected().await {
+                    Ok(()) => match self.session.as_mut() {
+                        Some(session) => session
+                            .list_sessions(cwd.as_deref())
+                            .await
+                            .map_err(|err| format!("{err:#}")),
+                        None => Err("ACP session unavailable".into()),
+                    },
+                    Err(err) => Err(format!("{err:#}")),
+                };
+                let _ = reply.send(res);
+            }
         }
     }
 
@@ -843,8 +1182,17 @@ impl AcpLoop {
         }
         let io = (self.spawner)(&self.config)
             .with_context(|| format!("failed to spawn ACP agent `{}`", self.config.program))?;
-        let session =
-            AcpSession::connect(io, &self.config, self.cwd.clone(), self.models.clone()).await?;
+        let replay_tx = EventSender::new(self.agent_tx.clone(), REPLAY_RUN_ID);
+        let session = AcpSession::connect(
+            io,
+            &self.config,
+            self.cwd.clone(),
+            self.models.clone(),
+            self.meta.clone(),
+            &self.start,
+            &replay_tx,
+        )
+        .await?;
         self.session = Some(session);
         Ok(())
     }
@@ -1515,6 +1863,11 @@ fn answer_to_outcome(
     }
 }
 
+fn parse_acp_timestamp(value: &str) -> Option<u64> {
+    let ts: Timestamp = value.parse().ok()?;
+    u64::try_from(ts.as_second()).ok()
+}
+
 fn find_preferred_mode(available: &[String], candidates: &[&str]) -> Option<String> {
     candidates.iter().find_map(|candidate| {
         available
@@ -1587,6 +1940,28 @@ mod tests {
             project::resolve_noninteractive(&cwd, TrustMode::Session).project_config,
             Arc::default(),
         ))
+    }
+
+    #[test_case("agy", "agy", &["acp"] ; "agy_preset")]
+    #[test_case("AGY", "agy", &["acp"] ; "agy_preset_case_insensitive")]
+    #[test_case("antigravity", "agy", &["acp"] ; "antigravity_preset")]
+    #[test_case("claude", "npx", &["-y", "@agentclientprotocol/claude-agent-acp"] ; "claude_preset")]
+    #[test_case("claude-code", "npx", &["-y", "@agentclientprotocol/claude-agent-acp"] ; "claude_code_preset")]
+    #[test_case("codex", "npx", &["-y", "@agentclientprotocol/codex-acp"] ; "codex_preset")]
+    #[test_case("mistral", "vibe-acp", &[] ; "mistral_preset")]
+    #[test_case("vibe", "vibe-acp", &[] ; "vibe_preset")]
+    #[test_case("grok", "grok", &["agent", "stdio"] ; "grok_preset")]
+    #[test_case("opencode", "opencode", &["acp"] ; "opencode_preset")]
+    #[test_case("opencode2", "opencode2", &["acp"] ; "opencode2_preset")]
+    #[test_case("agy acp --verbose", "agy", &["acp", "--verbose"] ; "custom_command_not_expanded")]
+    fn parse_expands_presets_and_keeps_custom_commands(
+        input: &str,
+        expected_program: &str,
+        expected_args: &[&str],
+    ) {
+        let cfg = AcpAgentConfig::parse(input, None).unwrap();
+        assert_eq!(cfg.program, expected_program);
+        assert_eq!(cfg.args, expected_args);
     }
 
     #[test_case("agy acp", None, "acp:agy" ; "direct_binary")]
@@ -1775,6 +2150,8 @@ mod tests {
             cmd_rx,
             None,
             test_permissions(false),
+            AcpSessionMeta::default(),
+            AcpSessionStart::New,
             PathBuf::from("/tmp"),
             Box::new(move |_| {
                 io.lock()
@@ -2008,6 +2385,8 @@ mod tests {
             cmd_rx,
             None,
             test_permissions(false),
+            AcpSessionMeta::default(),
+            AcpSessionStart::New,
             PathBuf::from("/tmp"),
             Box::new(move |_| {
                 io.lock()
@@ -2140,6 +2519,8 @@ mod tests {
             cmd_rx,
             None,
             Arc::clone(&permissions),
+            AcpSessionMeta::default(),
+            AcpSessionStart::New,
             PathBuf::from("/tmp"),
             Box::new(move |_| {
                 io.lock()
@@ -2365,6 +2746,8 @@ mod tests {
             cmd_rx,
             Some(bridge.clone()),
             test_permissions(false),
+            AcpSessionMeta::default(),
+            AcpSessionStart::New,
             PathBuf::from("/tmp"),
             Box::new(move |_| {
                 io.lock()
@@ -2460,6 +2843,213 @@ mod tests {
             bridge.current.load_full().as_deref().map(String::as_str),
             Some(MODEL_SECOND)
         );
+
+        drop(cmd_tx);
+        drop(queue_tx);
+        server_task.await.unwrap();
+        loop_task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn load_session_replays_history_and_lists_sessions_by_cwd() {
+        const OLD_SESSION_ID: &str = "sess-old-42";
+        const OTHER_SESSION_ID: &str = "sess-other-dir";
+        const OLD_TITLE: &str = "Previous Review";
+        const REPLAY_USER: &str = "check the project";
+        const REPLAY_ASSISTANT: &str = "Looks good.";
+
+        let (client_in, server_in) = duplex(16 * 1024);
+        let (server_out, client_out) = duplex(16 * 1024);
+        let (_stderr_w, client_err) = duplex(1024);
+
+        let io = Mutex::new(Some(AcpIo {
+            stdin: Box::new(client_in),
+            stdout: Box::new(client_out),
+            stderr: Box::new(client_err),
+            process: None,
+        }));
+
+        let (agent_tx, mut agent_rx) = unbounded_channel();
+        let (_answer_tx, answer_rx) = unbounded_channel();
+        let (cmd_tx, cmd_rx) = unbounded_channel();
+        let (queue_tx, queue_rx, notify_rx) = shared_queue::queue();
+        let cancels = RunCancels::new();
+        let ends = LoopEnds {
+            shared_history: Arc::new(ArcSwap::from_pointee(HistorySnapshot::default())),
+            agent_tx,
+            answer_rx,
+            queue: Arc::new(queue_rx),
+            notify_rx,
+            cancels: Arc::clone(&cancels),
+            mailbox: SessionMailbox::register(MakiId::generate()),
+            subagent_cancels: Arc::new(CancelMap::new()),
+        };
+
+        let meta = AcpSessionMeta::default();
+        let cfg = AcpAgentConfig::parse("fake-acp", None).unwrap();
+        let acp_loop = AcpLoop::with_spawner(
+            cfg,
+            ends,
+            cmd_rx,
+            None,
+            test_permissions(false),
+            meta.clone(),
+            AcpSessionStart::Load(OLD_SESSION_ID.into()),
+            PathBuf::from("/tmp"),
+            Box::new(move |_| {
+                io.lock()
+                    .unwrap()
+                    .take()
+                    .ok_or_else(|| io::Error::other("already spawned"))
+            }),
+        );
+        let loop_task = tokio::spawn(acp_loop.run());
+
+        let server_task = tokio::spawn(async move {
+            let mut reader = BufReader::new(server_in).lines();
+            let mut writer = server_out;
+
+            let init_msg = read_rpc(&mut reader).await;
+            write_rpc(
+                &mut writer,
+                &json!({
+                    "jsonrpc": JSONRPC_VERSION,
+                    "id": init_msg["id"],
+                    "result": {
+                        "protocolVersion": 1,
+                        "agentCapabilities": {
+                            "loadSession": true,
+                            "sessionCapabilities": { "list": {}, "resume": {} }
+                        }
+                    }
+                }),
+            )
+            .await;
+
+            let load_msg = read_rpc(&mut reader).await;
+            assert_eq!(load_msg["method"], METHOD_SESSION_LOAD);
+            assert_eq!(load_msg["params"]["sessionId"], OLD_SESSION_ID);
+
+            write_rpc(
+                &mut writer,
+                &json!({
+                    "jsonrpc": JSONRPC_VERSION,
+                    "method": METHOD_SESSION_UPDATE,
+                    "params": {
+                        "sessionId": OLD_SESSION_ID,
+                        "update": {
+                            "sessionUpdate": "user_message_chunk",
+                            "content": {"type": "text", "text": "check "}
+                        }
+                    }
+                }),
+            )
+            .await;
+            write_rpc(
+                &mut writer,
+                &json!({
+                    "jsonrpc": JSONRPC_VERSION,
+                    "method": METHOD_SESSION_UPDATE,
+                    "params": {
+                        "sessionId": OLD_SESSION_ID,
+                        "update": {
+                            "sessionUpdate": "user_message_chunk",
+                            "content": {"type": "text", "text": "the project"}
+                        }
+                    }
+                }),
+            )
+            .await;
+            write_rpc(
+                &mut writer,
+                &json!({
+                    "jsonrpc": JSONRPC_VERSION,
+                    "method": METHOD_SESSION_UPDATE,
+                    "params": {
+                        "sessionId": OLD_SESSION_ID,
+                        "update": {
+                            "sessionUpdate": "agent_message_chunk",
+                            "content": {"type": "text", "text": REPLAY_ASSISTANT}
+                        }
+                    }
+                }),
+            )
+            .await;
+            write_rpc(
+                &mut writer,
+                &json!({
+                    "jsonrpc": JSONRPC_VERSION,
+                    "id": load_msg["id"],
+                    "result": {}
+                }),
+            )
+            .await;
+
+            let list_msg = read_rpc(&mut reader).await;
+            assert_eq!(list_msg["method"], METHOD_SESSION_LIST);
+            write_rpc(
+                &mut writer,
+                &json!({
+                    "jsonrpc": JSONRPC_VERSION,
+                    "id": list_msg["id"],
+                    "result": {
+                        "sessions": [
+                            {
+                                "sessionId": OTHER_SESSION_ID,
+                                "cwd": "/var/other",
+                                "title": "Other Dir",
+                                "updatedAt": "2026-12-08T10:00:00Z"
+                            },
+                            {
+                                "sessionId": OLD_SESSION_ID,
+                                "cwd": "/tmp",
+                                "title": OLD_TITLE,
+                                "updatedAt": "2026-12-08T09:00:00Z"
+                            }
+                        ]
+                    }
+                }),
+            )
+            .await;
+        });
+
+        let mut replayed_user = None;
+        let mut replayed_assistant = String::new();
+        let mut saw_done = false;
+        while let Some(env) = timeout(TEST_TIMEOUT, agent_rx.recv()).await.unwrap() {
+            assert_eq!(env.run_id, REPLAY_RUN_ID);
+            match env.event {
+                AgentEvent::QueueItemConsumed { text, .. } => replayed_user = Some(text),
+                AgentEvent::TextDelta { text } => replayed_assistant.push_str(&text),
+                AgentEvent::Done { reason, .. } => {
+                    assert_eq!(reason, DoneReason::EndTurn);
+                    saw_done = true;
+                    break;
+                }
+                _ => {}
+            }
+        }
+        assert_eq!(replayed_user.as_deref(), Some(REPLAY_USER));
+        assert_eq!(replayed_assistant, REPLAY_ASSISTANT);
+        assert!(saw_done);
+        assert_eq!(meta.id().as_deref(), Some(OLD_SESSION_ID));
+
+        let (reply_tx, reply_rx) = oneshot::channel();
+        cmd_tx
+            .send(AcpCommand::ListSessions {
+                cwd: Some(PathBuf::from("/tmp")),
+                reply: reply_tx,
+            })
+            .unwrap();
+        let sessions = timeout(TEST_TIMEOUT, reply_rx)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!(sessions.len(), 1);
+        assert_eq!(sessions[0].id, OLD_SESSION_ID);
+        assert_eq!(sessions[0].title.as_deref(), Some(OLD_TITLE));
+        assert!(sessions[0].updated_at > 0);
 
         drop(cmd_tx);
         drop(queue_tx);
