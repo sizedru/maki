@@ -558,15 +558,34 @@ pub(crate) async fn parse_sse(
     Ok(assistant_response(content_blocks, usage, stop_reason))
 }
 
+fn counted(value: &Value, key: &str) -> u64 {
+    value.get(key).and_then(Value::as_u64).unwrap_or(0)
+}
+
 /// The usage a `response.completed` or `response.incomplete` event carries.
+/// `input_tokens` is the whole prompt. OpenAI reports the subsets in
+/// `input_tokens_details`; Claude reports `cache_read_input_tokens`,
+/// `cache_creation_input_tokens` and `cache_creation.ephemeral_*` beside it.
 fn parse_usage(event: &Value) -> Option<TokenUsage> {
     let u = event["response"].get("usage")?;
-    let input_tokens = u["input_tokens"].as_u64().unwrap_or(0);
-    let output_tokens = u["output_tokens"].as_u64().unwrap_or(0);
-
+    debug!(target: "maki_api_usage", usage = %u, "Responses usage");
+    let input_tokens = counted(u, "input_tokens");
+    let output_tokens = counted(u, "output_tokens");
     let details = &u["input_tokens_details"];
-    let cached = details["cached_tokens"].as_u64().unwrap_or(0);
-    let cache_write = details["cache_write_tokens"].as_u64().unwrap_or(0);
+    let cached = counted(details, "cached_tokens")
+        .max(counted(details, "cache_read_input_tokens"))
+        .max(counted(u, "cache_read_input_tokens"));
+    let cache_write = counted(details, "cache_write_tokens")
+        .max(counted(details, "cache_creation_tokens"))
+        .max(counted(details, "cache_creation_input_tokens"))
+        .max(counted(details, "cache_created_input_tokens"))
+        .max(counted(u, "cache_write_tokens"))
+        .max(counted(u, "cache_creation_input_tokens"))
+        .max(counted(u, "cache_created_input_tokens"))
+        .max(
+            counted(&u["cache_creation"], "ephemeral_5m_input_tokens")
+                .saturating_add(counted(&u["cache_creation"], "ephemeral_1h_input_tokens")),
+        );
 
     Some(TokenUsage {
         input: input_tokens
@@ -766,21 +785,24 @@ data: {\"response\":{\"status\":\"completed\",\"usage\":{\"input_tokens\":100,\"
         assert_eq!(deltas, vec!["Hello", " world"]);
     }
 
-    /// `input_tokens` is the total of fresh input, reads and writes, and
-    /// OpenAI documents writes at `input_tokens_details.cache_write_tokens`.
+    /// `input_tokens` is the total of fresh input, reads and writes. OpenAI
+    /// nests its write; Claude reports the same buckets beside `input_tokens`.
+    #[test_case(json!({"input_tokens": 100, "output_tokens": 10, "input_tokens_details": {"cached_tokens": 40, "cache_write_tokens": 30}}), 30, 40, 30 ; "openai_cache_write_tokens")]
+    #[test_case(json!({"input_tokens": 100, "output_tokens": 10, "cache_creation_input_tokens": 30, "cache_read_input_tokens": 40}), 30, 40, 30 ; "claude_top_level")]
+    #[test_case(json!({"input_tokens": 100, "output_tokens": 10, "cache_creation_input_tokens": 30, "cache_creation": {"ephemeral_5m_input_tokens": 20, "ephemeral_1h_input_tokens": 10}}), 70, 0, 30 ; "claude_breakdown_matches_flat")]
     #[tokio::test]
-    async fn parse_sse_cache_write_tokens() {
-        let sse = "\
-event: response.completed\n\
-data: {\"response\":{\"status\":\"completed\",\"usage\":{\"input_tokens\":100,\"output_tokens\":10,\"input_tokens_details\":{\"cached_tokens\":40,\"cache_write_tokens\":30}}}}\n\
-\n";
+    async fn parse_sse_cache_write_tokens(usage: Value, input: u64, read: u64, creation: u64) {
+        let sse = sse_event(
+            "response.completed",
+            &json!({"response": {"status": "completed", "usage": usage}}),
+        );
 
-        let (resp, _events) = run_sse(sse).await;
+        let (resp, _events) = run_sse(&sse).await;
         let resp = resp.unwrap();
 
-        assert_eq!(resp.usage.input, 30);
-        assert_eq!(resp.usage.cache_read, 40);
-        assert_eq!(resp.usage.cache_creation, 30);
+        assert_eq!(resp.usage.input, input);
+        assert_eq!(resp.usage.cache_read, read);
+        assert_eq!(resp.usage.cache_creation, creation);
         assert_eq!(resp.usage.output, 10);
     }
 
