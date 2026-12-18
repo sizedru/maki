@@ -8,7 +8,10 @@ use crossterm::event::{KeyCode, KeyEvent};
 use jiff::Timestamp;
 use jiff::tz::TimeZone;
 use maki_config::ClockFormat;
-use maki_providers::{Model, ModelUsageRow, ProviderUsage, TokenUsage, format_tokens, model_cost};
+use maki_providers::{
+    Model, ModelUsageRow, ProviderUsage, TokenUsage, catalog_fallback_cost_for_spec, format_tokens,
+    model_cost,
+};
 use maki_storage::sessions::StoredTokenUsage;
 use ratatui::Frame;
 use ratatui::layout::Rect;
@@ -20,6 +23,7 @@ use crate::components::ModalScroll;
 use crate::components::keybindings::key;
 use crate::components::modal::Modal;
 use crate::components::scrollbar::render_vertical_scrollbar;
+use crate::components::status_bar::CATALOG_COST_TAG;
 use crate::repaint::{Dirty, Watch};
 use crate::theme;
 
@@ -260,10 +264,23 @@ fn build_lines(
         lines.push(Line::from(header_row(model_w, theme)));
         for (id, usage) in rows.iter() {
             let cost = model_cost(id, usage, ctx.model, ctx.fast);
+            let estimated = if cost.is_none() {
+                usage.subsidised_list_cost.or_else(|| {
+                    if ctx.model.discovered_free
+                        && (id.as_str() == ctx.model.spec() || id.as_str() == ctx.model.id)
+                    {
+                        return None;
+                    }
+                    catalog_fallback_cost_for_spec(id, &(**usage).into())
+                })
+            } else {
+                None
+            };
             lines.push(Line::from(model_row(
                 model_display(id),
                 usage,
                 cost,
+                estimated,
                 model_w,
                 fg,
                 theme.status_dim,
@@ -332,7 +349,19 @@ fn totals_row(
                 theme.accent,
             ));
         }
+        (Some(c), Some(est), None) if est > 0.0 => {
+            spans.push(Span::styled(
+                format!("  ${c:.3} (+${est:.3} {CATALOG_COST_TAG})"),
+                theme.accent,
+            ));
+        }
         (Some(c), _, _) => spans.push(Span::styled(format!("  ${c:.3}"), theme.accent)),
+        (None, Some(est), _) if est > 0.0 => {
+            spans.push(Span::styled(
+                format!("  ${est:.3} {CATALOG_COST_TAG}"),
+                theme.accent,
+            ));
+        }
         (None, _, _) => {}
     }
     spans
@@ -421,6 +450,7 @@ fn model_row(
     id: &str,
     usage: &StoredTokenUsage,
     cost: Option<f64>,
+    estimated_cost: Option<f64>,
     model_w: usize,
     fg: Style,
     dim: Style,
@@ -439,9 +469,12 @@ fn model_row(
         gap(),
         num(usage.total()),
         gap(),
-        match cost {
-            Some(c) => Span::styled(format!("{c:>6.3}"), fg),
-            None => Span::styled(format!("{:>6}", "-"), dim),
+        match (cost, estimated_cost) {
+            (Some(c), _) => Span::styled(format!("{c:>6.3}"), fg),
+            (None, Some(est)) if est > 0.0 => {
+                Span::styled(format!("{est:>6.3} {CATALOG_COST_TAG}"), fg)
+            }
+            _ => Span::styled(format!("{:>6}", "-"), dim),
         },
     ]
 }
@@ -941,5 +974,51 @@ mod tests {
         assert_eq!(relative(120), "in 2 min");
         assert_eq!(relative(3 * HOUR + 36 * 60), "in 3 hr 36 min");
         assert_eq!(relative(5 * HOUR), "in 5 hr 0 min");
+    }
+
+    #[test]
+    fn usage_modal_renders_openrouter_fallback_tag_in_total_and_model_row() {
+        const MODEL_KEY: &str = "openai/muse-spark-1.3";
+        const EST_COST: f64 = 0.134;
+        let theme = theme::current();
+        let total = TokenUsage {
+            input: 69_700,
+            output: 8_500,
+            cache_read: 68_900,
+            cache_creation: 0,
+            cost: None,
+        };
+        let mut by_model = HashMap::new();
+        by_model.insert(
+            MODEL_KEY.to_owned(),
+            total.billed_with_subsidised_list_cost(None, Some(EST_COST)),
+        );
+        let mut model = Model::from_spec("anthropic/claude-sonnet-4-20250514").unwrap();
+        model.provider = Arc::from("openai");
+        model.id = "muse-spark-1.3".into();
+        model.pricing = maki_providers::ModelPricing::ZERO;
+
+        let ctx = UsageModalContext {
+            total: &total,
+            total_cost: None,
+            total_list_cost: Some(EST_COST),
+            by_model: &by_model,
+            model: &model,
+            fast: false,
+            clock_format: ClockFormat::default(),
+        };
+        let rendered: String = build_lines(&ctx, None, &theme)
+            .into_iter()
+            .map(|l| l.to_string())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            rendered.contains(&format!("${EST_COST:.3} {CATALOG_COST_TAG}")),
+            "{rendered}"
+        );
+        assert!(
+            rendered.contains(&format!("{EST_COST:>6.3} {CATALOG_COST_TAG}")),
+            "{rendered}"
+        );
     }
 }

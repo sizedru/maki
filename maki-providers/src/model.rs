@@ -18,7 +18,7 @@ use tracing::debug;
 
 use crate::ThinkingConfig;
 use crate::model_registry;
-use crate::providers::catalog::{self, CatalogMeta};
+use crate::providers::catalog::{self, CatalogMeta, lookup_catalog_pricing};
 use crate::providers::{anthropic, custom, plugin};
 use crate::spec::{ProviderRegistry, ProviderSpec};
 use crate::types::{
@@ -31,6 +31,7 @@ use maki_config::providers::{
 use url::Url;
 
 const PER_MILLION: f64 = 1_000_000.0;
+const LOCAL_PROVIDERS: &[&str] = &["ollama", "llama-cpp"];
 pub const FACT_SOURCE_CONFIG: &str = "config";
 pub const FACT_SOURCE_DISCOVERY: &str = "discovery";
 pub const FACT_SOURCE_TABLE: &str = "table";
@@ -1112,6 +1113,19 @@ impl Model {
             .flatten()
     }
 
+    /// Estimated API-equivalent cost from the warmed OpenRouter / models.dev
+    /// catalog when this model carries no own price table (e.g. a custom proxy
+    /// over OpenAI protocol) and wasn't explicitly marked free or local.
+    pub fn catalog_fallback_cost(&self, usage: &TokenUsage) -> Option<f64> {
+        if !self.pricing.is_zero() || self.discovered_free {
+            return None;
+        }
+        if LOCAL_PROVIDERS.contains(&self.provider.as_ref()) {
+            return None;
+        }
+        lookup_catalog_pricing(&self.id).map(|price| price.estimate(usage))
+    }
+
     /// Name of the subscription covering this model's cost (e.g. `"Max"`),
     /// or `None` when the model is billed per-token as usual.
     pub fn subsidy_source(&self) -> Option<&str> {
@@ -1375,6 +1389,19 @@ impl TokenUsage {
             + self.cache_creation as f64 * cache_write / PER_MILLION
             + self.cache_read as f64 * cache_read / PER_MILLION
     }
+}
+
+/// Estimates OpenRouter / models.dev catalog cost for a stored `provider/model`
+/// row when the provider itself has no price table. Local providers are skipped.
+pub fn catalog_fallback_cost_for_spec(spec: &str, usage: &TokenUsage) -> Option<f64> {
+    let (provider, model_id) = match spec.split_once('/') {
+        Some((p, m)) => (Some(p), m),
+        None => (None, spec),
+    };
+    if provider.is_some_and(|p| LOCAL_PROVIDERS.contains(&p)) {
+        return None;
+    }
+    lookup_catalog_pricing(model_id).map(|price| price.estimate(usage))
 }
 
 pub fn format_tokens(tokens: impl Into<u64>) -> String {

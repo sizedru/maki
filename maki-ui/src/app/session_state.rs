@@ -2,7 +2,10 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use maki_config::Effect;
-use maki_providers::{Model, RequestOptions, ThinkingConfig, TokenUsage, settle_session};
+use maki_providers::{
+    Model, RequestOptions, ThinkingConfig, TokenUsage, catalog_fallback_cost_for_spec,
+    settle_session,
+};
 use maki_storage::StateDir;
 use maki_storage::sessions::{SessionClaim, StoredEffect, StoredMode, StoredRule};
 
@@ -113,8 +116,17 @@ impl SessionState {
         // with no reference figure until the next turn lands.
         let subsidised_list_cost = session
             .usage_by_spec()
-            .values()
-            .filter_map(|usage| usage.subsidised_list_cost)
+            .iter()
+            .filter_map(|(id, usage)| {
+                usage.subsidised_list_cost.or_else(|| {
+                    if usage.cost.is_some()
+                        || (model.discovered_free && (*id == model.spec() || *id == model.id))
+                    {
+                        return None;
+                    }
+                    catalog_fallback_cost_for_spec(id, &(*usage).into())
+                })
+            })
             .reduce(|total, cost| total + cost);
         let context_size = session.meta.context_size;
 

@@ -13,6 +13,7 @@ use crate::agent::ACP_PROVIDER_SLUG;
 use crate::app::tasks::{TaskClock, TaskOutcome, TaskParent};
 use crate::chat::{Chat, ChatEventResult, DONE_TEXT, ERROR_TEXT};
 use crate::components::permission_prompt::ProjectAnswers;
+use crate::components::status_bar::CATALOG_COST_TAG;
 use crate::components::{
     BackgroundOutcome, DisplayMessage, DisplayRole, ExitRequest, RetryInfo, Status,
 };
@@ -359,7 +360,13 @@ impl App {
                 self.state.model.context_window = tc.context_window;
             }
             self.set_context_size(chat_idx, ctx_size);
-            self.chats[chat_idx].set_pending_turn_usage(tc.usage.format(tc.cost));
+            let turn_usage = match (tc.cost, tc.subsidised_list_cost) {
+                (None, Some(est)) if est > 0.0 => {
+                    format!("{} {CATALOG_COST_TAG}", tc.usage.format(Some(est)))
+                }
+                _ => tc.usage.format(tc.cost),
+            };
+            self.chats[chat_idx].set_pending_turn_usage(turn_usage);
             if let Some(tool_id) = subagent_id {
                 let formatted = tc.usage.format_sum_cost(self.chats[chat_idx].cost);
                 self.chats[MAIN_CHAT].set_tool_turn_usage(tool_id, formatted);

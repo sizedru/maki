@@ -339,9 +339,11 @@ impl App {
         );
         self.main_chat().load_messages(display_msgs);
         let cost = self.state.cost;
+        let list_cost = self.state.subsidised_list_cost;
         let context_size = self.state.context_size;
         let main = self.main_chat();
         main.cost = cost;
+        main.list_cost = list_cost;
         main.context_size = context_size;
         let meta = &self.state.session.meta;
         if let Some(draft) = meta.input_draft.clone() {
@@ -596,6 +598,7 @@ impl App {
         self.checkpoint_now();
         self.state.token_usage = TokenUsage::default();
         self.state.cost = None;
+        self.state.subsidised_list_cost = None;
         self.state.context_size = 0;
         self.state.plan = PlanState::None;
         if self.state.mode == Mode::Plan {

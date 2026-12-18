@@ -1102,24 +1102,26 @@ impl AcpSession {
 
         let last_idx = entries.len() - 1;
         let mut aux_cost_sum = 0.0;
-        let mut billed: Vec<(String, TokenUsage, Option<f64>)> = Vec::with_capacity(entries.len());
+        let mut billed: Vec<(String, TokenUsage, Option<f64>, Option<f64>)> =
+            Vec::with_capacity(entries.len());
         for (idx, (model, usage)) in entries.into_iter().enumerate() {
             let catalog_cost = lookup_catalog_pricing(&model).map(|p| p.estimate(&usage));
-            let cost = if idx == last_idx {
-                match agent_turn_cost {
-                    Some(total_delta) => Some((total_delta - aux_cost_sum).max(0.0)),
-                    None => catalog_cost,
+            let (cost, subsidised_list_cost) = match agent_turn_cost {
+                Some(total_delta) if idx == last_idx => {
+                    (Some((total_delta - aux_cost_sum).max(0.0)), None)
                 }
-            } else {
-                if let Some(c) = catalog_cost {
-                    aux_cost_sum += c;
+                Some(_) => {
+                    if let Some(c) = catalog_cost {
+                        aux_cost_sum += c;
+                    }
+                    (catalog_cost, None)
                 }
-                catalog_cost
+                None => (None, catalog_cost),
             };
-            billed.push((model, usage, cost));
+            billed.push((model, usage, cost, subsidised_list_cost));
         }
 
-        for (model, usage, cost) in billed {
+        for (model, usage, cost, subsidised_list_cost) in billed {
             let _ = event_tx.send(AgentEvent::TurnComplete(Box::new(TurnCompleteEvent {
                 message: Message {
                     role: Role::Assistant,
@@ -1129,7 +1131,7 @@ impl AcpSession {
                 model,
                 provider: Arc::from(ACP_PROVIDER_SLUG),
                 cost,
-                subsidised_list_cost: None,
+                subsidised_list_cost,
                 context_size: Some(context_size),
                 context_window,
             })));

@@ -377,13 +377,21 @@ fn finish_compact(
     } else {
         hooks.context_size
     };
+    let cost = model.billed_cost(&response.usage, false);
+    let subsidised_list_cost = model
+        .subsidised_list_cost(&response.usage, false)
+        .or_else(|| {
+            cost.is_none()
+                .then(|| model.catalog_fallback_cost(&response.usage))
+                .flatten()
+        });
     let _ = event_tx.send(AgentEvent::TurnComplete(Box::new(TurnCompleteEvent {
         message: response.message.clone(),
         usage: response.usage,
         model: model.id.clone(),
         provider: Arc::clone(&model.provider),
-        cost: model.billed_cost(&response.usage, false),
-        subsidised_list_cost: model.subsidised_list_cost(&response.usage, false),
+        cost,
+        subsidised_list_cost,
         context_size: Some(context_size),
         context_window: hooks.model.context_window,
     })));

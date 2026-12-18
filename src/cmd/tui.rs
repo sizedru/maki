@@ -183,8 +183,8 @@ async fn build_stack(
         .as_deref()
         .map(|cmd| AcpAgentConfig::parse(cmd, cli.model.clone()))
         .transpose()?;
+    tokio::spawn(warm_catalog());
     let (model, needs_login) = if let Some(ref acp) = acp_agent {
-        tokio::spawn(warm_catalog());
         let mut model = Model::from_spec(FALLBACK_MODEL_SPEC).expect("fallback model");
         model.provider = Arc::from(ACP_PROVIDER_SLUG);
         model.id = acp.display_id();

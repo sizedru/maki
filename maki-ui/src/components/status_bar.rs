@@ -30,6 +30,7 @@ const WORKFLOW_LABEL: &str = " [workflow]";
 const RESTRICTED_LABEL: &str = " [restricted]";
 const YOLO_LABEL: &str = " [yolo]";
 const YOLO_DIM_FACTOR: f32 = 0.15;
+pub(crate) const CATALOG_COST_TAG: &str = "(OR)";
 
 pub struct UsageStats {
     /// The whole session's bill, drawn next to the focused chat's own once
@@ -305,7 +306,13 @@ impl StatusBar {
                     (Some(cost), Some(list), Some(source)) if list > 0.0 => {
                         format!("{context_text} ${cost:.3} (~${list:.3} {source}) ")
                     }
+                    (Some(cost), Some(est), None) if est > 0.0 => {
+                        format!("{context_text} ${cost:.3} (+${est:.3} {CATALOG_COST_TAG}) ")
+                    }
                     (Some(cost), _, _) => format!("{context_text} ${cost:.3} "),
+                    (None, Some(est), _) if est > 0.0 => {
+                        format!("{context_text} ${est:.3} {CATALOG_COST_TAG} ")
+                    }
                     (None, _, _) => format!("{context_text} "),
                 };
                 rest_spans.push(Span::styled(
@@ -833,5 +840,20 @@ mod tests {
         bar.flash("Copied".into());
         bar.clear_flash();
         assert!(bar.flash.is_none());
+    }
+
+    #[test]
+    fn status_bar_renders_openrouter_fallback_cost_tag() {
+        const EST_COST: f64 = 0.134;
+        let mut ctx = context(&Status::Idle, None, false, false);
+        ctx.stats.cost = None;
+        ctx.stats.list_cost = Some(EST_COST);
+        ctx.stats.subsidy_source = None;
+
+        let text = draw(&ctx);
+        assert!(
+            text.contains(&format!("${EST_COST:.3} {CATALOG_COST_TAG}")),
+            "{text}"
+        );
     }
 }

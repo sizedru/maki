@@ -1061,6 +1061,14 @@ impl<'h> Agent<'h> {
             cost,
             self.model.list_cost(&response.usage, self.opts.fast),
         );
+        let subsidised_list_cost = self
+            .model
+            .subsidised_list_cost(&response.usage, self.opts.fast)
+            .or_else(|| {
+                cost.is_none()
+                    .then(|| self.model.catalog_fallback_cost(&response.usage))
+                    .flatten()
+            });
         self.event_tx
             .send(AgentEvent::TurnComplete(Box::new(TurnCompleteEvent {
                 message: response.message.clone(),
@@ -1068,9 +1076,7 @@ impl<'h> Agent<'h> {
                 model: self.model.id.clone(),
                 provider: Arc::clone(&self.model.provider),
                 cost,
-                subsidised_list_cost: self
-                    .model
-                    .subsidised_list_cost(&response.usage, self.opts.fast),
+                subsidised_list_cost,
                 context_size: Some(self.gauge.size()),
                 context_window: self.model.context_window,
             })))
