@@ -11,6 +11,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::future::{pending, ready};
 use std::mem;
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
 
@@ -47,7 +48,7 @@ use maki_providers::Timeouts;
 use maki_providers::model_registry;
 use maki_providers::models_cache::{ModelList, fetch_all_models_cached};
 use maki_providers::provider::{Provider, from_model};
-use maki_providers::{Message, Model, ModelTier};
+use maki_providers::{Message, Model, ModelTier, lookup_catalog_pricing};
 use maki_storage::StateDir;
 use maki_storage::blocking;
 use maki_storage::id::{MakiId, MakiIdParseError, SessionRef};
@@ -2855,17 +2856,35 @@ impl<'t> EventLoop<'t> {
         let Some(ref bridge) = self.ctx.acp_models else {
             return;
         };
-        let Some(current) = bridge.current.load_full() else {
+        let current = bridge.current.load_full();
+        let reported_window = bridge.context_window.load(Ordering::Relaxed);
+        if current.is_none() && reported_window == 0 {
             return;
-        };
+        }
         for idx in 0..self.sessions.len() {
             let existing = self.sessions[idx].slot.load_full();
-            if existing.model.id == *current {
+            let target_id = current
+                .as_deref()
+                .map(String::as_str)
+                .unwrap_or(&existing.model.id);
+            let target_window = if reported_window > 0 {
+                reported_window
+            } else if existing.model.context_window > 0 {
+                existing.model.context_window
+            } else {
+                lookup_catalog_pricing(target_id)
+                    .and_then(|p| p.context_window)
+                    .unwrap_or(0)
+            };
+            if existing.model.id == target_id && existing.model.context_window == target_window {
                 continue;
             }
             let mut model = existing.model.clone();
             model.provider = Arc::from(ACP_PROVIDER_SLUG);
-            model.id = (*current).clone();
+            model.id = target_id.to_owned();
+            if target_window > 0 {
+                model.context_window = target_window;
+            }
             let slot = Arc::new(ModelSlot {
                 model,
                 provider: Arc::clone(&existing.provider),
@@ -2885,6 +2904,9 @@ impl<'t> EventLoop<'t> {
             let mut model = existing.model.clone();
             model.provider = Arc::from(ACP_PROVIDER_SLUG);
             model.id = model_id.clone();
+            if let Some(window) = lookup_catalog_pricing(&model_id).and_then(|p| p.context_window) {
+                model.context_window = window;
+            }
             let slot = Arc::new(ModelSlot {
                 model,
                 provider: Arc::clone(&existing.provider),
@@ -2988,6 +3010,38 @@ impl<'t> EventLoop<'t> {
 
     fn refresh_usage(&mut self) {
         let rt = &self.sessions[self.focused];
+        if self.ctx.acp_agent.is_some() {
+            let slug: Arc<str> = Arc::from(ACP_PROVIDER_SLUG);
+            let slot = Arc::clone(&rt.app.usage_slot);
+            let cached = rt.handles.acp_quota();
+            let initial_state = match cached.clone() {
+                Some(usage) => UsageFetchState::Ready(usage),
+                None => UsageFetchState::Loading,
+            };
+            slot.store(Some(Arc::new(vec![ProviderQuota {
+                slug: Arc::clone(&slug),
+                state: initial_state,
+            }])));
+            if let Some(rx) = rt.handles.refresh_acp_quota() {
+                tokio::spawn(async move {
+                    let fetched = match timeout(Duration::from_secs(5), rx).await {
+                        Ok(Ok(usage)) => usage,
+                        _ => cached,
+                    };
+                    let state = match fetched {
+                        Some(usage) => UsageFetchState::Ready(usage),
+                        None => UsageFetchState::Unsupported,
+                    };
+                    slot.store(Some(Arc::new(vec![ProviderQuota { slug, state }])));
+                });
+            } else if cached.is_none() {
+                slot.store(Some(Arc::new(vec![ProviderQuota {
+                    slug,
+                    state: UsageFetchState::Unsupported,
+                }])));
+            }
+            return;
+        }
         let current = Arc::clone(&rt.slot.load().model.provider);
         let mut slugs: Vec<Arc<str>> = vec![Arc::clone(&current)];
         // Providers named by the session's rows, keyed `provider/id`. Dedup: a

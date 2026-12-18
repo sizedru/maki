@@ -30,10 +30,10 @@ pub use model::{
     ModelPricing, ModelTier, ThinkingOption, ThinkingSupport, TokenUsage, format_tokens,
 };
 pub use pricing::{model_cost, settle_session};
-pub use providers::catalog::ProviderData;
 pub use providers::catalog::{
-    catalog_provider, catalog_provider_if_available, catalog_providers,
-    catalog_providers_if_available, refresh_catalog, warm_catalog,
+    CatalogModelPrice, ProviderData, catalog_provider, catalog_provider_if_available,
+    catalog_providers, catalog_providers_if_available, lookup_catalog_pricing, refresh_catalog,
+    warm_catalog,
 };
 pub use providers::copilot::auth as copilot_auth;
 pub use providers::custom;

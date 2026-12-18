@@ -26,7 +26,7 @@ use tokio::sync::mpsc::unbounded_channel;
 use tokio::sync::oneshot;
 
 use self::run_cancels::RunCancels;
-use maki_providers::{Message, Timeouts};
+use maki_providers::{Message, ProviderUsage, Timeouts};
 use tokio_util::task::AbortOnDropHandle;
 use tracing::{info, warn};
 
@@ -192,6 +192,17 @@ impl AgentHandles {
 
     pub(crate) fn acp_session_title(&self) -> Option<String> {
         self.acp_meta.title()
+    }
+
+    pub(crate) fn acp_quota(&self) -> Option<ProviderUsage> {
+        self.acp_meta.quota()
+    }
+
+    pub(crate) fn refresh_acp_quota(&self) -> Option<oneshot::Receiver<Option<ProviderUsage>>> {
+        let tx = self.acp_cmd_tx.as_ref()?;
+        let (reply_tx, reply_rx) = oneshot::channel();
+        tx.send(AcpCommand::RefreshQuota { reply: reply_tx }).ok()?;
+        Some(reply_rx)
     }
 
     pub(crate) fn list_acp_sessions(

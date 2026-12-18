@@ -13,8 +13,8 @@ use maki_agent::tools::ToolRegistry;
 use maki_config::project::{self, ProjectDecision, TrustAnswer, TrustMode, policy_grant};
 use maki_config::{Config, ProjectConfig, load_env_files, load_permissions};
 use maki_lua::{InitFiles, Interaction, PackPlan, PackReport, PluginHost};
-use maki_providers::ModelPricing;
 use maki_providers::model::Model;
+use maki_providers::{ModelPricing, warm_catalog};
 use maki_storage::StateDir;
 use maki_ui::{AcpAgentConfig, AcpSessionStart, OpenSession, RunOutcome};
 
@@ -184,6 +184,7 @@ async fn build_stack(
         .map(|cmd| AcpAgentConfig::parse(cmd, cli.model.clone()))
         .transpose()?;
     let (model, needs_login) = if let Some(ref acp) = acp_agent {
+        tokio::spawn(warm_catalog());
         let mut model = Model::from_spec(FALLBACK_MODEL_SPEC).expect("fallback model");
         model.provider = Arc::from(ACP_PROVIDER_SLUG);
         model.id = acp.display_id();

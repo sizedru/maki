@@ -27,7 +27,7 @@ use maki_storage::auth::load_provider_credentials;
 use maki_storage::id::SessionRef;
 
 use crate::headers::HeaderError;
-use crate::model::{Model, ModelInfo, ModelPricing};
+use crate::model::{Model, ModelInfo, ModelPricing, TokenUsage};
 use crate::provider::{BoxFuture, Provider};
 use crate::providers::anthropic::{self, shared};
 use crate::providers::codec::SessionCarrier;
@@ -82,6 +82,32 @@ const IMAGE_MODALITY: &str = "image";
 /// fallbacks to reach for instead, which are per provider and so beat a guess.
 const DEFAULT_CONTEXT: u32 = 128_000;
 const DEFAULT_OUTPUT: u32 = 64_000;
+const PRICING_PROVIDERS: &[&str] = &[
+    "openrouter",
+    "anthropic",
+    "openai",
+    "google",
+    "xai",
+    "mistral",
+    "zai",
+    "deepseek",
+    "opencode",
+];
+const FLAT_VENDOR_PREFIXES: &[&str] = &[
+    "zai-",
+    "z-ai-",
+    "xai-",
+    "x-ai-",
+    "anthropic-",
+    "openai-",
+    "google-",
+    "mistral-",
+    "mistralai-",
+    "deepseek-",
+];
+const EFFORT_SUFFIXES: &[&str] = &[
+    "-xhigh", "-high", "-medium", "-low", "-minimal", "-max", "-ultra", "-fast",
+];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EndpointType {
@@ -494,6 +520,48 @@ impl CatalogData {
             .or_else(|| self.plan_models.get(slug)?.get(model_id))
     }
 
+    fn models_for_slug(&self, slug: &str) -> Option<&HashMap<String, CatalogMeta>> {
+        self.providers
+            .get(slug)
+            .map(|data| &data.models)
+            .or_else(|| self.builtin_models.get(slug))
+    }
+
+    fn lookup_pricing(&self, model_id: &str) -> Option<CatalogModelPrice> {
+        let candidates = model_lookup_candidates(model_id);
+        for &slug in PRICING_PROVIDERS {
+            let Some(models) = self.models_for_slug(slug) else {
+                continue;
+            };
+            for candidate in &candidates {
+                for (key, meta) in models {
+                    if key.contains(':') {
+                        continue;
+                    }
+                    let Some(ref raw_pricing) = meta.pricing else {
+                        continue;
+                    };
+                    if raw_pricing.is_zero() {
+                        continue;
+                    }
+                    if normalize_model_key(key) == *candidate {
+                        let mut pricing = raw_pricing.clone();
+                        if pricing.cache_write == 0.0 {
+                            pricing.cache_write = pricing.input;
+                        }
+                        return Some(CatalogModelPrice {
+                            pricing,
+                            context_window: meta.context,
+                            matched_id: key.clone(),
+                            source: slug,
+                        });
+                    }
+                }
+            }
+        }
+        None
+    }
+
     pub(crate) fn lookup(
         &self,
         provider: &str,
@@ -584,6 +652,75 @@ pub async fn catalog_provider(provider_id: &str) -> Option<&'static ProviderData
 /// if the catalog has already been downloaded. Never triggers a fetch.
 pub fn catalog_provider_if_available(provider_id: &str) -> Option<&'static ProviderData> {
     SHARED_CATALOG.get()?.provider(provider_id)
+}
+
+#[derive(Debug, Clone)]
+pub struct CatalogModelPrice {
+    pub pricing: ModelPricing,
+    pub context_window: Option<u32>,
+    pub matched_id: String,
+    pub source: &'static str,
+}
+
+impl CatalogModelPrice {
+    pub fn estimate(&self, usage: &TokenUsage) -> f64 {
+        usage.estimate(&self.pricing, false)
+    }
+}
+
+/// Resolves list pricing for an arbitrary model ID (such as one reported by an
+/// external ACP agent) against the warmed models.dev catalog, preferring
+/// OpenRouter rates and falling back to first-party providers.
+pub fn lookup_catalog_pricing(model_id: &str) -> Option<CatalogModelPrice> {
+    SHARED_CATALOG.get()?.lookup_pricing(model_id)
+}
+
+fn normalize_model_key(id: &str) -> String {
+    let bare = id.rsplit('/').next().unwrap_or(id);
+    bare.to_ascii_lowercase().replace('.', "-")
+}
+
+fn strip_date_suffix(id: &str) -> Option<&str> {
+    let (prefix, tail) = id.rsplit_once('-')?;
+    let is_date = (tail.len() == 4 || tail.len() == 8) && tail.bytes().all(|b| b.is_ascii_digit());
+    is_date.then_some(prefix)
+}
+
+fn push_candidate(out: &mut Vec<String>, raw: &str) {
+    let key = normalize_model_key(raw);
+    if !key.is_empty() && !out.contains(&key) {
+        out.push(key);
+    }
+}
+
+fn model_lookup_candidates(model_id: &str) -> Vec<String> {
+    let trimmed = model_id.trim();
+    let without_brackets = trimmed
+        .split_once('[')
+        .map_or(trimmed, |(head, _)| head)
+        .to_ascii_lowercase();
+    let mut out = Vec::new();
+    push_candidate(&mut out, &without_brackets);
+    for prefix in FLAT_VENDOR_PREFIXES {
+        if let Some(stripped) = without_brackets.strip_prefix(prefix) {
+            push_candidate(&mut out, stripped);
+        }
+    }
+    let snapshot = out.clone();
+    for base in &snapshot {
+        for suffix in EFFORT_SUFFIXES {
+            if let Some(stripped) = base.strip_suffix(suffix) {
+                push_candidate(&mut out, stripped);
+            }
+        }
+    }
+    let snapshot = out.clone();
+    for base in &snapshot {
+        if let Some(stripped) = strip_date_suffix(base) {
+            push_candidate(&mut out, stripped);
+        }
+    }
+    out
 }
 
 /// What a catalog provider's wire sends for `choice`. The messages wire
@@ -3090,6 +3227,79 @@ mod tests {
     #[test]
     fn available_if_warm_returns_false_when_catalog_cold() {
         assert!(!available_if_warm("opencode-go"));
+    }
+
+    #[test_case("claude-opus-5-5", "anthropic/claude-opus-5.5", 4.0, 5.0 ; "dot_to_dash")]
+    #[test_case("gpt-6.3-astra[medium]", "openai/gpt-6.3-astra", 8.0, 10.0 ; "bracket_effort")]
+    #[test_case("gemini-4-neon-high", "google/gemini-4-neon", 3.0, 0.083333 ; "effort_suffix")]
+    #[test_case("grok-4.7", "x-ai/grok-4.7", 2.0, 2.0 ; "missing_cache_write_falls_back_to_input")]
+    #[test_case("zai-glm-5-3", "z-ai/glm-5.3", 0.0697, 0.0697 ; "flat_vendor_prefix_skips_free_tag")]
+    #[test_case("deepseek-v4-1-flash-1017", "deepseek/deepseek-v4.1-flash", 0.05, 0.05 ; "date_suffix_fallback")]
+    fn catalog_lookup_pricing_matches_acp_model_ids(
+        query: &str,
+        expected_id: &str,
+        expected_input: f64,
+        expected_cache_write: f64,
+    ) {
+        let (_tmp, state_dir) = temp_state_dir();
+        let model = |input: f64, output: f64, cache_read: Option<f64>, cache_write: Option<f64>| {
+            CatalogModel {
+                limit: Some(CatalogLimits {
+                    context: Some(1_000_000),
+                    input: None,
+                    output: Some(64_000),
+                }),
+                cost: Some(CatalogCost {
+                    input: Some(input),
+                    output: Some(output),
+                    cache_read,
+                    cache_write,
+                }),
+                ..CatalogModel::default()
+            }
+        };
+        let mut providers: CatalogIndex = HashMap::new();
+        providers.insert(
+            "openrouter".into(),
+            CatalogProvider {
+                name: "OpenRouter".into(),
+                env: vec!["OPENROUTER_API_KEY".into()],
+                npm: "@openrouter/ai-sdk-provider".into(),
+                api: Some("https://openrouter.ai/api/v1".into()),
+                models: HashMap::from([
+                    (
+                        "anthropic/claude-opus-5.5".into(),
+                        model(4.0, 20.0, Some(0.2), Some(5.0)),
+                    ),
+                    (
+                        "openai/gpt-6.3-astra".into(),
+                        model(8.0, 40.0, Some(0.4), Some(10.0)),
+                    ),
+                    (
+                        "google/gemini-4-neon".into(),
+                        model(3.0, 15.0, Some(0.15), Some(0.083333)),
+                    ),
+                    ("x-ai/grok-4.7".into(), model(2.0, 6.0, Some(0.5), None)),
+                    ("z-ai/glm-5.3:free".into(), model(0.0, 0.0, None, None)),
+                    (
+                        "z-ai/glm-5.3".into(),
+                        model(0.0697, 1.4, Some(0.0689), None),
+                    ),
+                    (
+                        "deepseek/deepseek-v4.1-flash".into(),
+                        model(0.05, 0.48, Some(0.018), None),
+                    ),
+                ]),
+            },
+        );
+
+        let data = CatalogData::from_index(providers, &state_dir);
+        let found = data.lookup_pricing(query).expect("expected catalog match");
+        assert_eq!(found.source, "openrouter");
+        assert_eq!(found.matched_id, expected_id);
+        assert_eq!(found.pricing.input, expected_input);
+        assert_eq!(found.pricing.cache_write, expected_cache_write);
+        assert_eq!(found.context_window, Some(1_000_000));
     }
 }
 

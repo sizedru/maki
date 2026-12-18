@@ -9,6 +9,7 @@ use super::{
     AUTH_EXPIRED_MSG, App, ERROR_BUBBLE_MAX_CHARS, ExitOnDone, MAIN_CHAT, MISSING_TOOL_COMPLETION,
     RESTORE_RUN_ID,
 };
+use crate::agent::ACP_PROVIDER_SLUG;
 use crate::app::tasks::{TaskClock, TaskOutcome, TaskParent};
 use crate::chat::{Chat, ChatEventResult, DONE_TEXT, ERROR_TEXT};
 use crate::components::permission_prompt::ProjectAnswers;
@@ -350,6 +351,13 @@ impl App {
             let ctx_size = tc
                 .context_size
                 .unwrap_or_else(|| tc.usage.context_tokens().min(u32::MAX as u64) as u32);
+            if tc.context_window > 0
+                && chat_idx == MAIN_CHAT
+                && (self.state.model.context_window == 0
+                    || self.state.model.provider.as_ref() == ACP_PROVIDER_SLUG)
+            {
+                self.state.model.context_window = tc.context_window;
+            }
             self.set_context_size(chat_idx, ctx_size);
             self.chats[chat_idx].set_pending_turn_usage(tc.usage.format(tc.cost));
             if let Some(tool_id) = subagent_id {

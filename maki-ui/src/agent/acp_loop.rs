@@ -4,6 +4,7 @@ use std::env;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -19,7 +20,7 @@ use agent_client_protocol_schema::v1::{
     SessionConfigOptionValue, SessionConfigSelectOptions, SessionId, SessionModeId,
     SessionModeState, SessionNotification, SessionUpdate, SetSessionConfigOptionRequest,
     SetSessionConfigOptionResponse, SetSessionModeRequest, StopReason, TextContent, ToolCall,
-    ToolCallContent, ToolCallStatus, ToolCallUpdate, ToolKind,
+    ToolCallContent, ToolCallStatus, ToolCallUpdate, ToolKind, UsageUpdate,
 };
 use agent_client_protocol_schema::{MaybeUndefined, ProtocolVersion};
 use arc_swap::ArcSwapOption;
@@ -29,12 +30,15 @@ use jiff::Timestamp;
 use maki_agent::permissions::{PermissionAnswer, PermissionManager, TaggedAnswer};
 use maki_agent::{
     AgentEvent, AgentInput, AgentMode, CancelToken, DoneReason, Envelope, EventSender, RunTotals,
-    TextOutput, ToolDoneEvent, ToolOutput, ToolStartEvent,
+    TextOutput, ToolDoneEvent, ToolOutput, ToolStartEvent, TurnCompleteEvent,
 };
 use maki_config::ToolKey;
 use maki_providers::models_cache::ModelList;
 use maki_providers::provider::ProviderStatus;
-use maki_providers::{ContentBlock as MsgContentBlock, TokenUsage};
+use maki_providers::{
+    ContentBlock as MsgContentBlock, Message, ProviderUsage, Role, TokenUsage, UsageLimit,
+    lookup_catalog_pricing,
+};
 use maki_storage::paths::canonicalize_clean;
 use serde::Serialize;
 use serde_json::{Value, json};
@@ -63,7 +67,13 @@ const METHOD_SESSION_UPDATE: &str = "session/update";
 const METHOD_SESSION_SET_MODE: &str = "session/set_mode";
 const METHOD_SESSION_SET_CONFIG: &str = "session/set_config_option";
 const METHOD_REQUEST_PERMISSION: &str = "session/request_permission";
+const METHOD_QUOTA_STATUS: &str = "quota/status";
+const METHOD_QUOTA_STATUS_UPDATE: &str = "quota/status_update";
+const METHOD_AUTH_STATUS_UPDATE: &str = "auth/status_update";
+const METHOD_LEGACY_AUTH_STATUS_UPDATE: &str = "_auth/status_update";
+const METHOD_XAI_SESSION_NOTIFICATION: &str = "_x.ai/session_notification";
 const MODEL_CONFIG_ID: &str = "model";
+const GENERIC_MODEL_ALIASES: &[&str] = &["default", "auto"];
 pub(crate) const ACP_PROVIDER_SLUG: &str = "acp";
 const ACP_LABEL_PREFIX: &str = "acp:";
 const REPLAY_RUN_ID: u64 = 0;
@@ -141,6 +151,7 @@ pub(crate) struct AcpSessionInfo {
 pub(crate) struct AcpSessionMeta {
     id: Arc<ArcSwapOption<String>>,
     title: Arc<ArcSwapOption<String>>,
+    quota: Arc<ArcSwapOption<ProviderUsage>>,
 }
 
 impl AcpSessionMeta {
@@ -152,12 +163,39 @@ impl AcpSessionMeta {
         self.title.load_full().map(|s| (*s).clone())
     }
 
+    pub(crate) fn quota(&self) -> Option<ProviderUsage> {
+        self.quota.load_full().map(|u| (*u).clone())
+    }
+
     pub(crate) fn set_id(&self, id: String) {
         self.id.store(Some(Arc::new(id)));
     }
 
     pub(crate) fn set_title(&self, title: String) {
         self.title.store(Some(Arc::new(title)));
+    }
+
+    fn merge_plan(&self, plan: String) {
+        let mut usage = self.quota().unwrap_or_else(|| ProviderUsage {
+            plan: None,
+            limits: Vec::new(),
+            by_model_today: Vec::new(),
+        });
+        usage.plan = Some(plan);
+        self.quota.store(Some(Arc::new(usage)));
+    }
+
+    fn merge_limits(&self, limits: Vec<UsageLimit>) {
+        if limits.is_empty() {
+            return;
+        }
+        let mut usage = self.quota().unwrap_or_else(|| ProviderUsage {
+            plan: None,
+            limits: Vec::new(),
+            by_model_today: Vec::new(),
+        });
+        usage.limits = limits;
+        self.quota.store(Some(Arc::new(usage)));
     }
 }
 
@@ -168,12 +206,16 @@ pub(crate) enum AcpCommand {
         cwd: Option<PathBuf>,
         reply: oneshot::Sender<Result<Vec<AcpSessionInfo>, String>>,
     },
+    RefreshQuota {
+        reply: oneshot::Sender<Option<ProviderUsage>>,
+    },
 }
 
 #[derive(Clone)]
 pub(crate) struct AcpModelBridge {
     pub(crate) available: Arc<ArcSwapOption<ModelList>>,
     pub(crate) current: Arc<ArcSwapOption<String>>,
+    pub(crate) context_window: Arc<AtomicU32>,
     pub(crate) changed: Arc<Notify>,
 }
 
@@ -187,7 +229,14 @@ impl AcpModelBridge {
         Self {
             available,
             current: Arc::new(ArcSwapOption::empty()),
+            context_window: Arc::new(AtomicU32::new(0)),
             changed,
+        }
+    }
+
+    fn set_context_window(&self, window: u32) {
+        if window > 0 && self.context_window.swap(window, Ordering::Relaxed) != window {
+            self.changed.notify_one();
         }
     }
 
@@ -333,11 +382,15 @@ struct AcpSession {
     _stderr_task: AbortOnDropHandle<()>,
     _process: Option<Child>,
     capabilities: AgentCapabilities,
+    has_quota_capability: bool,
+    model_context_windows: HashMap<String, u32>,
     session_id: SessionId,
     meta: AcpSessionMeta,
     available_modes: Vec<String>,
     current_mode: Option<String>,
     model_config_id: Option<SessionConfigId>,
+    active_model: Option<String>,
+    fallback_model_id: String,
     models: Option<AcpModelBridge>,
     next_id: i64,
     tools: HashMap<String, AcpToolState>,
@@ -345,6 +398,8 @@ struct AcpSession {
     context_size: u32,
     context_window: u32,
     cost: Option<f64>,
+    billed_cumulative_cost: f64,
+    pending_turn_usage: Option<RawTurnUsage>,
     turns: u32,
 }
 
@@ -379,11 +434,15 @@ impl AcpSession {
             _stderr_task: stderr_task,
             _process: io.process,
             capabilities: AgentCapabilities::default(),
+            has_quota_capability: false,
+            model_context_windows: HashMap::new(),
             session_id: SessionId::from(String::new()),
             meta,
             available_modes: Vec::new(),
             current_mode: None,
             model_config_id: None,
+            active_model: config.model.clone(),
+            fallback_model_id: config.display_id(),
             models,
             next_id: 1,
             tools: HashMap::new(),
@@ -391,6 +450,8 @@ impl AcpSession {
             context_size: 0,
             context_window: 0,
             cost: None,
+            billed_cumulative_cost: 0.0,
+            pending_turn_usage: None,
             turns: 0,
         };
 
@@ -405,6 +466,7 @@ impl AcpSession {
             agent = ?init_result.get("agentInfo"),
             "ACP client initialized"
         );
+        session.ingest_initialize_meta(&init_result);
         if let Ok(init_resp) = serde_json::from_value::<InitializeResponse>(init_result) {
             session.capabilities = init_resp.agent_capabilities;
         }
@@ -480,6 +542,7 @@ impl AcpSession {
             .call_simple(METHOD_SESSION_NEW, &new_req)
             .await
             .context("ACP session/new failed")?;
+        self.ingest_session_meta(&new_value);
         let new_resp: NewSessionResponse =
             serde_json::from_value(new_value).context("decode ACP session/new response")?;
         let sid = new_resp.session_id.0.to_string();
@@ -515,36 +578,40 @@ impl AcpSession {
             if matches_response_id(&msg, id) {
                 break extract_rpc_result(msg, METHOD_SESSION_LOAD)?;
             }
-            if msg.get("method").and_then(Value::as_str) == Some(METHOD_SESSION_UPDATE) {
+            if let Some(method) = msg.get("method").and_then(Value::as_str) {
                 let params = msg.get("params").cloned().unwrap_or(Value::Null);
-                if let Ok(notif) = serde_json::from_value::<SessionNotification>(params) {
-                    match notif.update {
-                        SessionUpdate::UserMessageChunk(chunk) => {
-                            if let Some(text) = content_block_text(&chunk.content) {
-                                pending_user.push_str(&text);
+                if method == METHOD_SESSION_UPDATE {
+                    if let Ok(notif) = serde_json::from_value::<SessionNotification>(params) {
+                        match notif.update {
+                            SessionUpdate::UserMessageChunk(chunk) => {
+                                if let Some(text) = content_block_text(&chunk.content) {
+                                    pending_user.push_str(&text);
+                                }
                             }
-                        }
-                        other => {
-                            if !pending_user.is_empty() {
-                                let _ = replay_tx.send(AgentEvent::QueueItemConsumed {
-                                    text: std::mem::take(&mut pending_user),
-                                    images: Vec::new(),
-                                });
-                                replayed_any = true;
+                            other => {
+                                if !pending_user.is_empty() {
+                                    let _ = replay_tx.send(AgentEvent::QueueItemConsumed {
+                                        text: std::mem::take(&mut pending_user),
+                                        images: Vec::new(),
+                                    });
+                                    replayed_any = true;
+                                }
+                                if matches!(
+                                    other,
+                                    SessionUpdate::AgentMessageChunk(_)
+                                        | SessionUpdate::AgentThoughtChunk(_)
+                                        | SessionUpdate::ToolCall(_)
+                                        | SessionUpdate::ToolCallUpdate(_)
+                                        | SessionUpdate::Plan(_)
+                                ) {
+                                    replayed_any = true;
+                                }
+                                self.handle_session_update(other, replay_tx);
                             }
-                            if matches!(
-                                other,
-                                SessionUpdate::AgentMessageChunk(_)
-                                    | SessionUpdate::AgentThoughtChunk(_)
-                                    | SessionUpdate::ToolCall(_)
-                                    | SessionUpdate::ToolCallUpdate(_)
-                                    | SessionUpdate::Plan(_)
-                            ) {
-                                replayed_any = true;
-                            }
-                            self.handle_session_update(other, replay_tx);
                         }
                     }
+                } else {
+                    self.handle_notification(method, &params, None);
                 }
             }
         };
@@ -557,11 +624,15 @@ impl AcpSession {
             replayed_any = true;
         }
 
+        self.ingest_session_meta(&load_value);
         let load_resp: LoadSessionResponse =
             serde_json::from_value(load_value).context("decode ACP session/load response")?;
         self.session_id = SessionId::from(target_id.to_owned());
         self.meta.set_id(target_id.to_owned());
         self.apply_session_setup(load_resp.modes, load_resp.config_options);
+        if let Some(cost) = self.cost {
+            self.billed_cumulative_cost = cost;
+        }
 
         if replayed_any {
             let _ = replay_tx.send(AgentEvent::Done {
@@ -583,11 +654,15 @@ impl AcpSession {
             .call_simple(METHOD_SESSION_RESUME, &req)
             .await
             .context("ACP session/resume failed")?;
+        self.ingest_session_meta(&value);
         let resp: ResumeSessionResponse =
             serde_json::from_value(value).context("decode ACP session/resume response")?;
         self.session_id = SessionId::from(target_id.to_owned());
         self.meta.set_id(target_id.to_owned());
         self.apply_session_setup(resp.modes, resp.config_options);
+        if let Some(cost) = self.cost {
+            self.billed_cumulative_cost = cost;
+        }
         Ok(())
     }
 
@@ -655,6 +730,10 @@ impl AcpSession {
             return;
         };
         self.model_config_id = Some(config_id);
+        if !is_generic_model_alias(&current) {
+            self.active_model = Some(current.clone());
+        }
+        self.sync_model_window(&current);
         if let Some(ref bridge) = self.models {
             bridge.publish(Some(current), values);
         }
@@ -677,13 +756,322 @@ impl AcpSession {
             && !resp.config_options.is_empty()
         {
             self.apply_config_options(&resp.config_options);
-        } else if let Some(ref bridge) = self.models {
-            bridge
-                .current
-                .store(Some(Arc::new(wanted_model.to_owned())));
-            bridge.changed.notify_one();
+        } else {
+            if !is_generic_model_alias(wanted_model) {
+                self.active_model = Some(wanted_model.to_owned());
+            }
+            self.sync_model_window(wanted_model);
+            if let Some(ref bridge) = self.models {
+                bridge
+                    .current
+                    .store(Some(Arc::new(wanted_model.to_owned())));
+                bridge.changed.notify_one();
+            }
         }
         Ok(())
+    }
+
+    async fn refresh_quota(&mut self) -> Option<ProviderUsage> {
+        if self.has_quota_capability {
+            match self.call_simple(METHOD_QUOTA_STATUS, &json!({})).await {
+                Ok(val) => {
+                    let limits = parse_quota_pools(&val);
+                    self.meta.merge_limits(limits);
+                }
+                Err(err) => debug!(error = %err, "ACP quota/status failed"),
+            }
+        }
+        self.meta.quota()
+    }
+
+    fn ingest_initialize_meta(&mut self, init_result: &Value) {
+        self.has_quota_capability = init_result
+            .pointer("/agentCapabilities/quota")
+            .is_some_and(Value::is_object);
+        if let Some(models) = init_result
+            .pointer("/_meta/modelState/availableModels")
+            .and_then(Value::as_array)
+        {
+            for item in models {
+                let Some(id) = item.get("modelId").and_then(Value::as_str) else {
+                    continue;
+                };
+                if let Some(window) = item
+                    .pointer("/_meta/totalContextTokens")
+                    .and_then(Value::as_u64)
+                    .map(|n| n.min(u32::MAX as u64) as u32)
+                    .filter(|&w| w > 0)
+                {
+                    self.model_context_windows.insert(id.to_owned(), window);
+                }
+            }
+        }
+        if let Some(current) = init_result
+            .pointer("/_meta/modelState/currentModelId")
+            .and_then(Value::as_str)
+        {
+            if !is_generic_model_alias(current) {
+                self.active_model = Some(current.to_owned());
+            }
+            self.sync_model_window(current);
+        }
+    }
+
+    fn ingest_session_meta(&mut self, value: &Value) {
+        if let Some(tier_name) = value
+            .pointer("/_meta/antigravity/tier/name")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            self.meta.merge_plan(tier_name.to_owned());
+        }
+    }
+
+    fn sync_model_window(&mut self, model_id: &str) {
+        let window = self
+            .model_context_windows
+            .get(model_id)
+            .copied()
+            .or_else(|| lookup_catalog_pricing(model_id).and_then(|p| p.context_window));
+        if let Some(window) = window.filter(|&w| w > 0) {
+            if self.context_window == 0 {
+                self.context_window = window;
+            }
+            if let Some(ref bridge) = self.models {
+                bridge.set_context_window(window);
+            }
+        }
+    }
+
+    fn handle_notification(
+        &mut self,
+        method: &str,
+        params: &Value,
+        event_tx: Option<&EventSender>,
+    ) {
+        match method {
+            METHOD_SESSION_UPDATE => {
+                match serde_json::from_value::<SessionNotification>(params.clone()) {
+                    Ok(notif) => match event_tx {
+                        Some(tx) => self.handle_session_update(notif.update, tx),
+                        None => self.handle_idle_session_update(notif.update),
+                    },
+                    Err(err) => {
+                        debug!(error = %err, "ignored unparseable ACP session/update");
+                    }
+                }
+            }
+            METHOD_QUOTA_STATUS_UPDATE => {
+                let limits = parse_quota_pools(params);
+                self.meta.merge_limits(limits);
+            }
+            METHOD_AUTH_STATUS_UPDATE | METHOD_LEGACY_AUTH_STATUS_UPDATE => {
+                if let Some(plan) = parse_auth_plan(params) {
+                    self.meta.merge_plan(plan);
+                }
+            }
+            METHOD_XAI_SESSION_NOTIFICATION => {
+                if params
+                    .pointer("/update/sessionUpdate")
+                    .and_then(Value::as_str)
+                    == Some("turn_completed")
+                    && let Some(usage) = params.pointer("/update/usage").and_then(parse_raw_usage)
+                {
+                    self.pending_turn_usage = Some(usage);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn handle_idle_session_update(&mut self, update: SessionUpdate) {
+        match update {
+            SessionUpdate::UsageUpdate(usage) => self.handle_usage_update(usage),
+            SessionUpdate::ConfigOptionUpdate(update) => {
+                self.apply_config_options(&update.config_options);
+            }
+            SessionUpdate::SessionInfoUpdate(info) => {
+                if let MaybeUndefined::Value(title) = info.title {
+                    let trimmed = title.trim();
+                    if !trimmed.is_empty() {
+                        self.meta.set_title(trimmed.to_owned());
+                    }
+                }
+            }
+            SessionUpdate::CurrentModeUpdate(mode) => {
+                self.current_mode = Some(mode.current_mode_id.0.to_string());
+            }
+            _ => {}
+        }
+    }
+
+    fn handle_usage_update(&mut self, usage: UsageUpdate) {
+        self.context_size = usage.used.min(u32::MAX as u64) as u32;
+        let window = usage.size.min(u32::MAX as u64) as u32;
+        if window > 0 {
+            self.context_window = window;
+            if let Some(ref bridge) = self.models {
+                bridge.set_context_window(window);
+            }
+        }
+        if let Some(cost) = usage.cost
+            && cost.amount > 0.0
+        {
+            self.cost = Some(cost.amount);
+        }
+        if let Some(meta) = usage.meta {
+            if let Some(model) = meta
+                .get("_claude/model")
+                .and_then(Value::as_str)
+                .filter(|m| !m.is_empty() && !is_generic_model_alias(m))
+            {
+                self.active_model = Some(model.to_owned());
+            }
+            if let Some(turn_usage) = meta
+                .get("antigravity")
+                .and_then(|v| v.get("turnUsage"))
+                .and_then(parse_raw_usage)
+            {
+                self.pending_turn_usage = Some(turn_usage);
+            }
+        }
+    }
+
+    fn resolve_primary_model(
+        &self,
+        prompt_val: &Value,
+        entries: &[(String, TokenUsage)],
+    ) -> String {
+        if let Some(model) = prompt_val
+            .pointer("/_meta/modelId")
+            .and_then(Value::as_str)
+            .filter(|m| !m.is_empty() && !is_generic_model_alias(m))
+        {
+            return model.to_owned();
+        }
+        if let Some(ref model) = self.active_model
+            && !is_generic_model_alias(model)
+        {
+            return model.clone();
+        }
+        if let Some(ref bridge) = self.models
+            && let Some(model) = bridge.current.load_full()
+            && !is_generic_model_alias(&model)
+        {
+            return (*model).clone();
+        }
+        if let Some((model, _)) = entries.iter().max_by_key(|(_, u)| u.context_tokens()) {
+            return model.clone();
+        }
+        self.fallback_model_id.clone()
+    }
+
+    fn emit_turn_usage(&mut self, prompt_val: &Value, event_tx: &EventSender) {
+        let mut per_model = parse_model_usage_breakdown(prompt_val);
+        let top_raw = prompt_val
+            .get("usage")
+            .and_then(parse_raw_usage)
+            .or_else(|| prompt_val.pointer("/_meta/usage").and_then(parse_raw_usage))
+            .or_else(|| prompt_val.get("_meta").and_then(parse_raw_usage))
+            .or_else(|| self.pending_turn_usage.take());
+        self.pending_turn_usage = None;
+
+        let primary_model = self.resolve_primary_model(prompt_val, &per_model);
+        let agent_turn_cost = match self.cost {
+            Some(cum) if cum > self.billed_cumulative_cost => {
+                let delta = cum - self.billed_cumulative_cost;
+                self.billed_cumulative_cost = cum;
+                Some(delta)
+            }
+            _ => None,
+        };
+
+        let entries: Vec<(String, TokenUsage)> = if !per_model.is_empty() {
+            // Put primary model last so status bar context & pending turn badge reflect it.
+            let primary_idx = per_model
+                .iter()
+                .position(|(m, _)| *m == primary_model)
+                .or_else(|| {
+                    per_model
+                        .iter()
+                        .enumerate()
+                        .max_by_key(|(_, (_, u))| u.context_tokens())
+                        .map(|(idx, _)| idx)
+                });
+            if let Some(idx) = primary_idx {
+                let primary = per_model.remove(idx);
+                per_model.push(primary);
+            }
+            per_model
+        } else if let Some(raw) = top_raw {
+            vec![(primary_model.clone(), raw.into_token_usage())]
+        } else if self.context_size > 0 || agent_turn_cost.is_some() {
+            vec![(primary_model.clone(), TokenUsage::default())]
+        } else {
+            return;
+        };
+
+        let context_window = if self.context_window > 0 {
+            self.context_window
+        } else {
+            self.model_context_windows
+                .get(&primary_model)
+                .copied()
+                .or_else(|| lookup_catalog_pricing(&primary_model).and_then(|p| p.context_window))
+                .unwrap_or(0)
+        };
+        if context_window > 0 {
+            self.context_window = context_window;
+            if let Some(ref bridge) = self.models {
+                bridge.set_context_window(context_window);
+            }
+        }
+
+        let primary_tokens = entries
+            .last()
+            .map_or(0, |(_, u)| u.context_tokens().min(u32::MAX as u64) as u32);
+        let context_size = if self.context_size > 0 {
+            self.context_size
+        } else {
+            primary_tokens
+        };
+        self.context_size = context_size;
+
+        let last_idx = entries.len() - 1;
+        let mut aux_cost_sum = 0.0;
+        let mut billed: Vec<(String, TokenUsage, Option<f64>)> = Vec::with_capacity(entries.len());
+        for (idx, (model, usage)) in entries.into_iter().enumerate() {
+            let catalog_cost = lookup_catalog_pricing(&model).map(|p| p.estimate(&usage));
+            let cost = if idx == last_idx {
+                match agent_turn_cost {
+                    Some(total_delta) => Some((total_delta - aux_cost_sum).max(0.0)),
+                    None => catalog_cost,
+                }
+            } else {
+                if let Some(c) = catalog_cost {
+                    aux_cost_sum += c;
+                }
+                catalog_cost
+            };
+            billed.push((model, usage, cost));
+        }
+
+        for (model, usage, cost) in billed {
+            let _ = event_tx.send(AgentEvent::TurnComplete(Box::new(TurnCompleteEvent {
+                message: Message {
+                    role: Role::Assistant,
+                    ..Default::default()
+                },
+                usage,
+                model,
+                provider: Arc::from(ACP_PROVIDER_SLUG),
+                cost,
+                subsidised_list_cost: None,
+                context_size: Some(context_size),
+                context_window,
+            })));
+        }
     }
 
     fn alloc_id(&mut self) -> i64 {
@@ -757,6 +1145,10 @@ impl AcpSession {
             if matches_response_id(&msg, id) {
                 return extract_rpc_result(msg, method);
             }
+            if let Some(notif_method) = msg.get("method").and_then(Value::as_str) {
+                let notif_params = msg.get("params").cloned().unwrap_or(Value::Null);
+                self.handle_notification(notif_method, &notif_params, None);
+            }
         }
     }
 
@@ -815,13 +1207,7 @@ impl AcpSession {
             SessionUpdate::ToolCall(tc) => self.handle_tool_call(tc, event_tx),
             SessionUpdate::ToolCallUpdate(update) => self.handle_tool_call_update(update, event_tx),
             SessionUpdate::Plan(plan) => self.handle_plan(plan, event_tx),
-            SessionUpdate::UsageUpdate(usage) => {
-                self.context_size = usage.used.min(u32::MAX as u64) as u32;
-                self.context_window = usage.size.min(u32::MAX as u64) as u32;
-                if let Some(cost) = usage.cost {
-                    self.cost = Some(cost.amount);
-                }
-            }
+            SessionUpdate::UsageUpdate(usage) => self.handle_usage_update(usage),
             SessionUpdate::CurrentModeUpdate(mode) => {
                 let id = mode.current_mode_id.0.to_string();
                 let changed = self.current_mode.as_deref() != Some(id.as_str());
@@ -1110,6 +1496,7 @@ impl AcpLoop {
 
         let mut cmd_open = true;
         loop {
+            let has_session = self.session.is_some();
             tokio::select! {
                 biased;
 
@@ -1138,6 +1525,27 @@ impl AcpLoop {
                         let event_tx = EventSender::new(self.agent_tx.clone(), run_id);
                         self.queue
                             .publish_if_empty(|| event_tx.try_send(AgentEvent::QueueDrained));
+                    }
+                }
+
+                line_res = read_optional_session_line(&mut self.session), if has_session => {
+                    match line_res {
+                        Ok(line) => {
+                            if let Some(msg) = parse_json_line(&line)
+                                && let Some(session) = self.session.as_mut()
+                                && let Some(method) = msg.get("method").and_then(Value::as_str)
+                            {
+                                if let Some(rpc_id) = incoming_request_id(&msg) {
+                                    let _ = session.send_method_not_found(rpc_id, method).await;
+                                } else {
+                                    let params = msg.get("params").cloned().unwrap_or(Value::Null);
+                                    session.handle_notification(method, &params, None);
+                                }
+                            }
+                        }
+                        Err(_) => {
+                            self.session = None;
+                        }
                     }
                 }
             }
@@ -1172,6 +1580,13 @@ impl AcpLoop {
                     Err(err) => Err(format!("{err:#}")),
                 };
                 let _ = reply.send(res);
+            }
+            AcpCommand::RefreshQuota { reply } => {
+                let quota = match self.session.as_mut() {
+                    Some(session) => session.refresh_quota().await,
+                    None => self.meta.quota(),
+                };
+                let _ = reply.send(quota);
             }
         }
     }
@@ -1266,6 +1681,7 @@ impl AcpLoop {
             bail!("ACP session unavailable");
         };
 
+        session.pending_turn_usage = None;
         session
             .sync_mode(&input.mode, self.permissions.is_yolo())
             .await;
@@ -1353,9 +1769,10 @@ impl AcpLoop {
                     if matches_response_id(&msg, prompt_id) {
                         match extract_rpc_result(msg, METHOD_SESSION_PROMPT) {
                             Ok(val) => {
-                                let resp: PromptResponse = serde_json::from_value(val)
+                                let resp: PromptResponse = serde_json::from_value(val.clone())
                                     .context("decode ACP session/prompt response")?;
                                 session.turns += 1;
+                                session.emit_turn_usage(&val, event_tx);
                                 break match resp.stop_reason {
                                     StopReason::Cancelled => Ok(DoneReason::Cancelled),
                                     StopReason::MaxTokens => Ok(DoneReason::MaxTokens),
@@ -1425,14 +1842,9 @@ impl AcpLoop {
                             } else {
                                 let _ = session.send_method_not_found(rpc_id, method).await;
                             }
-                        } else if method == METHOD_SESSION_UPDATE {
+                        } else {
                             let params = msg.get("params").cloned().unwrap_or(Value::Null);
-                            match serde_json::from_value::<SessionNotification>(params) {
-                                Ok(notif) => session.handle_session_update(notif.update, event_tx),
-                                Err(err) => {
-                                    debug!(error = %err, "ignored unparseable ACP session/update");
-                                }
-                            }
+                            session.handle_notification(method, &params, Some(event_tx));
                         }
                     }
                 }
@@ -1458,6 +1870,224 @@ impl AcpLoop {
             Err(err) => Err(err),
         }
     }
+}
+
+async fn read_optional_session_line(session: &mut Option<AcpSession>) -> Result<String> {
+    match session.as_mut() {
+        Some(s) => s.read_line().await,
+        None => std::future::pending().await,
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct RawTurnUsage {
+    input: u64,
+    output: u64,
+    cached_read: u64,
+    cached_write: u64,
+    thought: u64,
+    total: u64,
+}
+
+impl RawTurnUsage {
+    fn is_zero(&self) -> bool {
+        self.input == 0
+            && self.output == 0
+            && self.cached_read == 0
+            && self.cached_write == 0
+            && self.thought == 0
+            && self.total == 0
+    }
+
+    fn into_token_usage(self) -> TokenUsage {
+        let cached_total = self.cached_read.saturating_add(self.cached_write);
+        let output = if self.thought > 0
+            && self.total > 0
+            && (self.input + self.output + self.thought == self.total
+                || self.input + cached_total + self.output + self.thought == self.total)
+        {
+            self.output.saturating_add(self.thought)
+        } else {
+            self.output
+        };
+        let input = if cached_total > 0
+            && self.total > 0
+            && self.input >= cached_total
+            && self.input.saturating_add(output) == self.total
+        {
+            self.input - cached_total
+        } else {
+            self.input
+        };
+        TokenUsage {
+            input,
+            output,
+            cache_creation: self.cached_write,
+            cache_read: self.cached_read,
+            cost: None,
+        }
+    }
+}
+
+fn json_u64(obj: &Value, keys: &[&str]) -> u64 {
+    keys.iter()
+        .find_map(|k| obj.get(*k).and_then(Value::as_u64))
+        .unwrap_or(0)
+}
+
+fn parse_raw_usage(val: &Value) -> Option<RawTurnUsage> {
+    if !val.is_object() {
+        return None;
+    }
+    let raw = RawTurnUsage {
+        input: json_u64(val, &["inputTokens", "input_tokens"]),
+        output: json_u64(val, &["outputTokens", "output_tokens"]),
+        cached_read: json_u64(
+            val,
+            &[
+                "cachedReadTokens",
+                "cachedInputTokens",
+                "cached_read_tokens",
+                "cached_input_tokens",
+            ],
+        ),
+        cached_write: json_u64(
+            val,
+            &[
+                "cachedWriteTokens",
+                "cacheCreationTokens",
+                "cacheWriteInputTokens",
+                "cached_write_tokens",
+                "cache_creation_tokens",
+            ],
+        ),
+        thought: json_u64(
+            val,
+            &[
+                "thoughtTokens",
+                "reasoningTokens",
+                "reasoningOutputTokens",
+                "thought_tokens",
+                "reasoning_tokens",
+            ],
+        ),
+        total: json_u64(val, &["totalTokens", "total_tokens"]),
+    };
+    (!raw.is_zero()).then_some(raw)
+}
+
+fn parse_model_usage_breakdown(prompt_val: &Value) -> Vec<(String, TokenUsage)> {
+    let mut out = Vec::new();
+    if let Some(items) = prompt_val
+        .pointer("/_meta/quota/model_usage")
+        .and_then(Value::as_array)
+    {
+        for item in items {
+            let Some(model) = item.get("model").and_then(Value::as_str) else {
+                continue;
+            };
+            if let Some(raw) = item.get("token_count").and_then(parse_raw_usage) {
+                out.push((model.to_owned(), raw.into_token_usage()));
+            }
+        }
+    }
+    if out.is_empty()
+        && let Some(map) = prompt_val
+            .pointer("/_meta/usage/modelUsage")
+            .and_then(Value::as_object)
+    {
+        for (model, val) in map {
+            if let Some(raw) = parse_raw_usage(val) {
+                out.push((model.clone(), raw.into_token_usage()));
+            }
+        }
+    }
+    out
+}
+
+fn parse_auth_plan(params: &Value) -> Option<String> {
+    if let Some(accounts) = params.get("accounts").and_then(Value::as_array) {
+        let active = accounts
+            .iter()
+            .find(|a| a.get("active").and_then(Value::as_bool) == Some(true))
+            .or_else(|| accounts.first());
+        if let Some(label) = active
+            .and_then(|a| a.get("label"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return Some(label.to_owned());
+        }
+    }
+    params
+        .pointer("/authStatus/label")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+}
+
+fn parse_quota_pools(val: &Value) -> Vec<UsageLimit> {
+    let Some(pools) = val.get("pools").and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    let mut limits = Vec::new();
+    for pool in pools {
+        let Some(meters) = pool.get("meters").and_then(Value::as_array) else {
+            continue;
+        };
+        if meters.is_empty() {
+            continue;
+        }
+        let pool_label = pool
+            .get("label")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        for meter in meters {
+            let label = meter
+                .get("label")
+                .and_then(Value::as_str)
+                .or(pool_label)
+                .or_else(|| meter.get("meterId").and_then(Value::as_str))
+                .unwrap_or("quota")
+                .to_owned();
+            let percentage = meter
+                .get("usedPercent")
+                .and_then(Value::as_f64)
+                .map(|p| p.round().clamp(0.0, 100.0) as u32);
+            let reset_at = meter
+                .get("resetsAt")
+                .and_then(Value::as_str)
+                .and_then(|s| s.parse::<Timestamp>().ok())
+                .map(|ts| ts.as_millisecond().max(0) as u64);
+            let detail = match (
+                meter.get("remaining").and_then(Value::as_f64),
+                meter.get("unit").and_then(Value::as_str),
+            ) {
+                (Some(rem), Some(unit)) => Some(format!("{rem} {unit} left")),
+                (Some(rem), None) => Some(format!("{rem} left")),
+                _ => None,
+            };
+            if percentage.is_none() && detail.is_none() {
+                continue;
+            }
+            limits.push(UsageLimit {
+                label,
+                percentage,
+                reset_at,
+                detail,
+            });
+        }
+    }
+    limits
+}
+
+fn is_generic_model_alias(model_id: &str) -> bool {
+    GENERIC_MODEL_ALIASES
+        .iter()
+        .any(|alias| model_id.eq_ignore_ascii_case(alias))
 }
 
 fn extract_model_options(
@@ -3050,6 +3680,536 @@ mod tests {
         assert_eq!(sessions[0].id, OLD_SESSION_ID);
         assert_eq!(sessions[0].title.as_deref(), Some(OLD_TITLE));
         assert!(sessions[0].updated_at > 0);
+
+        drop(cmd_tx);
+        drop(queue_tx);
+        server_task.await.unwrap();
+        loop_task.await.unwrap();
+    }
+
+    #[test_case(
+        RawTurnUsage { input: 2, output: 4, cached_read: 9446, cached_write: 12228, thought: 0, total: 21680 },
+        2, 4, 9446, 12228
+        ; "claude_exclusive"
+    )]
+    #[test_case(
+        RawTurnUsage { input: 3570, output: 5, cached_read: 9856, cached_write: 0, thought: 0, total: 13431 },
+        3570, 5, 9856, 0
+        ; "codex_exclusive"
+    )]
+    #[test_case(
+        RawTurnUsage { input: 4373, output: 8, cached_read: 5364, cached_write: 0, thought: 6, total: 9751 },
+        4373, 14, 5364, 0
+        ; "opencode_exclusive_plus_thought"
+    )]
+    #[test_case(
+        RawTurnUsage { input: 10204, output: 21, cached_read: 0, cached_write: 0, thought: 19, total: 10225 },
+        10204, 21, 0, 0
+        ; "agy_thought_included_in_output"
+    )]
+    #[test_case(
+        RawTurnUsage { input: 19877, output: 32, cached_read: 2560, cached_write: 0, thought: 31, total: 19909 },
+        17317, 32, 2560, 0
+        ; "grok_inclusive_input_and_output"
+    )]
+    #[test_case(
+        RawTurnUsage { input: 10683, output: 3, cached_read: 8640, cached_write: 0, thought: 0, total: 10686 },
+        2043, 3, 8640, 0
+        ; "mistral_inclusive_input"
+    )]
+    fn raw_turn_usage_normalizes_for_all_acp_agents(
+        raw: RawTurnUsage,
+        expected_input: u64,
+        expected_output: u64,
+        expected_cache_read: u64,
+        expected_cache_write: u64,
+    ) {
+        let usage = raw.into_token_usage();
+        assert_eq!(usage.input, expected_input);
+        assert_eq!(usage.output, expected_output);
+        assert_eq!(usage.cache_read, expected_cache_read);
+        assert_eq!(usage.cache_creation, expected_cache_write);
+    }
+
+    #[test]
+    fn parse_quota_pools_and_auth_plan_extracts_claude_and_codex_shapes() {
+        const CLAUDE_PLAN: &str = "Claude Pro";
+        const FIVE_HOUR: &str = "5-hour limit";
+        const WEEKLY: &str = "Weekly limit";
+        const CREDITS: &str = "Credits";
+
+        let auth = json!({
+            "state": "authenticated",
+            "accounts": [{"label": CLAUDE_PLAN, "active": true}]
+        });
+        assert_eq!(parse_auth_plan(&auth).as_deref(), Some(CLAUDE_PLAN));
+
+        let claude_pools = json!({
+            "pools": [
+                {
+                    "poolId": "plan",
+                    "label": "Plan usage",
+                    "meters": [
+                        {"meterId": "five_hour", "label": FIVE_HOUR, "usedPercent": 12.4, "resetsAt": "2026-12-18T00:30:00.000Z"},
+                        {"meterId": "seven_day", "label": WEEKLY, "usedPercent": 45, "resetsAt": "2026-12-22T07:00:00.000Z"}
+                    ]
+                },
+                {
+                    "poolId": "extra_usage",
+                    "label": "Extra usage",
+                    "state": "unavailable",
+                    "meters": []
+                }
+            ]
+        });
+        let limits = parse_quota_pools(&claude_pools);
+        assert_eq!(limits.len(), 2);
+        assert_eq!(limits[0].label, FIVE_HOUR);
+        assert_eq!(limits[0].percentage, Some(12));
+        assert!(limits[0].reset_at.is_some());
+        assert_eq!(limits[1].label, WEEKLY);
+        assert_eq!(limits[1].percentage, Some(45));
+
+        let codex_pools = json!({
+            "pools": [
+                {
+                    "poolId": "credits",
+                    "label": CREDITS,
+                    "meters": [{"meterId": "balance", "unit": "credits", "remaining": 0}]
+                }
+            ]
+        });
+        let codex_limits = parse_quota_pools(&codex_pools);
+        assert_eq!(codex_limits.len(), 1);
+        assert_eq!(codex_limits[0].label, CREDITS);
+        assert_eq!(codex_limits[0].percentage, None);
+        assert_eq!(codex_limits[0].detail.as_deref(), Some("0 credits left"));
+    }
+
+    #[tokio::test]
+    async fn acp_loop_emits_turn_complete_with_cost_deltas_and_refreshes_quota() {
+        const SID: &str = "s-usage";
+        const PLAN_LABEL: &str = "Claude Pro";
+        const PRIMARY_MODEL: &str = "claude-opus-5-5";
+        const AUX_MODEL: &str = "claude-haiku-5-5";
+        const WINDOW: u32 = 1_000_000;
+        const TURN1_COST: f64 = 0.10;
+        const TURN2_COST: f64 = 0.15;
+
+        let (client_in, server_in) = duplex(16 * 1024);
+        let (server_out, client_out) = duplex(16 * 1024);
+        let (_err_w, err_r) = duplex(1024);
+        let io = Arc::new(Mutex::new(Some(AcpIo {
+            stdin: Box::new(client_in),
+            stdout: Box::new(client_out),
+            stderr: Box::new(err_r),
+            process: None,
+        })));
+
+        let (agent_tx, mut agent_rx) = unbounded_channel();
+        let (_answer_tx, answer_rx) = unbounded_channel();
+        let (queue_tx, queue_rx, notify_rx) = shared_queue::queue();
+        let (cmd_tx, cmd_rx) = unbounded_channel();
+        let available = Arc::new(ArcSwapOption::empty());
+        let changed = Arc::new(Notify::new());
+        let bridge = AcpModelBridge::new(Arc::clone(&available), Arc::clone(&changed));
+        let meta = AcpSessionMeta::default();
+        let cancels = RunCancels::new();
+        let ends = LoopEnds {
+            shared_history: Arc::new(ArcSwap::from_pointee(HistorySnapshot::default())),
+            agent_tx,
+            answer_rx,
+            queue: Arc::new(queue_rx),
+            notify_rx,
+            cancels: Arc::clone(&cancels),
+            mailbox: SessionMailbox::register(MakiId::generate()),
+            subagent_cancels: Arc::new(CancelMap::new()),
+        };
+
+        let cfg = AcpAgentConfig::parse("fake-acp", None).unwrap();
+        let acp_loop = AcpLoop::with_spawner(
+            cfg,
+            ends,
+            cmd_rx,
+            Some(bridge.clone()),
+            test_permissions(false),
+            meta.clone(),
+            AcpSessionStart::New,
+            PathBuf::from("/tmp"),
+            Box::new(move |_| {
+                io.lock()
+                    .unwrap()
+                    .take()
+                    .ok_or_else(|| io::Error::other("already spawned"))
+            }),
+        );
+        let loop_task = tokio::spawn(acp_loop.run());
+
+        let server_task = tokio::spawn(async move {
+            let mut reader = BufReader::new(server_in).lines();
+            let mut writer = server_out;
+
+            let init_msg = read_rpc(&mut reader).await;
+            write_rpc(
+                &mut writer,
+                &json!({
+                    "jsonrpc": JSONRPC_VERSION,
+                    "id": init_msg["id"],
+                    "result": {
+                        "protocolVersion": 1,
+                        "agentCapabilities": { "quota": {} }
+                    }
+                }),
+            )
+            .await;
+            write_rpc(
+                &mut writer,
+                &json!({
+                    "jsonrpc": JSONRPC_VERSION,
+                    "method": METHOD_AUTH_STATUS_UPDATE,
+                    "params": {
+                        "state": "authenticated",
+                        "accounts": [{ "label": PLAN_LABEL, "active": true }]
+                    }
+                }),
+            )
+            .await;
+
+            let new_msg = read_rpc(&mut reader).await;
+            write_rpc(
+                &mut writer,
+                &json!({
+                    "jsonrpc": JSONRPC_VERSION,
+                    "id": new_msg["id"],
+                    "result": { "sessionId": SID }
+                }),
+            )
+            .await;
+
+            // Turn 1: multi-model breakdown + cumulative cost 0.10
+            let prompt1 = read_rpc(&mut reader).await;
+            write_rpc(
+                &mut writer,
+                &json!({
+                    "jsonrpc": JSONRPC_VERSION,
+                    "method": METHOD_SESSION_UPDATE,
+                    "params": {
+                        "sessionId": SID,
+                        "update": {
+                            "sessionUpdate": "usage_update",
+                            "used": 21680,
+                            "size": WINDOW,
+                            "cost": { "amount": TURN1_COST, "currency": "USD" },
+                            "_meta": { "_claude/model": PRIMARY_MODEL }
+                        }
+                    }
+                }),
+            )
+            .await;
+            write_rpc(
+                &mut writer,
+                &json!({
+                    "jsonrpc": JSONRPC_VERSION,
+                    "id": prompt1["id"],
+                    "result": {
+                        "stopReason": "end_turn",
+                        "usage": {
+                            "inputTokens": 2,
+                            "outputTokens": 4,
+                            "cachedReadTokens": 9446,
+                            "cachedWriteTokens": 12228,
+                            "totalTokens": 21680
+                        },
+                        "_meta": {
+                            "quota": {
+                                "model_usage": [
+                                    {
+                                        "model": AUX_MODEL,
+                                        "token_count": {
+                                            "totalTokens": 1224,
+                                            "inputTokens": 1210,
+                                            "outputTokens": 14
+                                        }
+                                    },
+                                    {
+                                        "model": PRIMARY_MODEL,
+                                        "token_count": {
+                                            "totalTokens": 21680,
+                                            "inputTokens": 2,
+                                            "cachedInputTokens": 9446,
+                                            "cachedWriteTokens": 12228,
+                                            "outputTokens": 4
+                                        }
+                                    }
+                                ]
+                            }
+                        }
+                    }
+                }),
+            )
+            .await;
+
+            // Turn 2: cumulative cost rises to 0.15 -> delta must be 0.05
+            let prompt2 = read_rpc(&mut reader).await;
+            write_rpc(
+                &mut writer,
+                &json!({
+                    "jsonrpc": JSONRPC_VERSION,
+                    "method": METHOD_SESSION_UPDATE,
+                    "params": {
+                        "sessionId": SID,
+                        "update": {
+                            "sessionUpdate": "usage_update",
+                            "used": 25000,
+                            "size": WINDOW,
+                            "cost": { "amount": TURN2_COST, "currency": "USD" },
+                            "_meta": { "_claude/model": PRIMARY_MODEL }
+                        }
+                    }
+                }),
+            )
+            .await;
+            write_rpc(
+                &mut writer,
+                &json!({
+                    "jsonrpc": JSONRPC_VERSION,
+                    "id": prompt2["id"],
+                    "result": {
+                        "stopReason": "end_turn",
+                        "usage": {
+                            "inputTokens": 100,
+                            "outputTokens": 20,
+                            "cachedReadTokens": 24880,
+                            "totalTokens": 25000
+                        }
+                    }
+                }),
+            )
+            .await;
+
+            // RefreshQuota RPC
+            let quota_msg = read_rpc(&mut reader).await;
+            assert_eq!(quota_msg["method"], METHOD_QUOTA_STATUS);
+            write_rpc(
+                &mut writer,
+                &json!({
+                    "jsonrpc": JSONRPC_VERSION,
+                    "id": quota_msg["id"],
+                    "result": {
+                        "pools": [{
+                            "poolId": "plan",
+                            "meters": [{ "meterId": "five_hour", "label": "5-hour limit", "usedPercent": 17 }]
+                        }]
+                    }
+                }),
+            )
+            .await;
+        });
+
+        queue_tx.push(QueueItem::Message(QueuedInput {
+            text: "turn 1".into(),
+            input: make_input("turn 1"),
+            run_id: 1,
+            displayed: true,
+        }));
+
+        let mut turn1_events = Vec::new();
+        while let Some(env) = timeout(TEST_TIMEOUT, agent_rx.recv()).await.unwrap() {
+            match env.event {
+                AgentEvent::TurnComplete(tc) => turn1_events.push(*tc),
+                AgentEvent::Done { .. } => break,
+                _ => {}
+            }
+        }
+        assert_eq!(turn1_events.len(), 2);
+        assert_eq!(turn1_events[0].model, AUX_MODEL);
+        assert_eq!(turn1_events[1].model, PRIMARY_MODEL);
+        assert_eq!(turn1_events[1].context_window, WINDOW);
+        assert_eq!(turn1_events[1].context_size, Some(21680));
+        let turn1_cost_sum: f64 = turn1_events.iter().filter_map(|e| e.cost).sum();
+        assert!((turn1_cost_sum - TURN1_COST).abs() < 1e-6);
+
+        queue_tx.push(QueueItem::Message(QueuedInput {
+            text: "turn 2".into(),
+            input: make_input("turn 2"),
+            run_id: 2,
+            displayed: true,
+        }));
+
+        let mut turn2_events = Vec::new();
+        while let Some(env) = timeout(TEST_TIMEOUT, agent_rx.recv()).await.unwrap() {
+            match env.event {
+                AgentEvent::TurnComplete(tc) => turn2_events.push(*tc),
+                AgentEvent::Done { .. } => break,
+                _ => {}
+            }
+        }
+        assert_eq!(turn2_events.len(), 1);
+        assert!((turn2_events[0].cost.unwrap() - (TURN2_COST - TURN1_COST)).abs() < 1e-6);
+        assert_eq!(bridge.context_window.load(Ordering::Relaxed), WINDOW);
+
+        let (reply_tx, reply_rx) = oneshot::channel();
+        cmd_tx
+            .send(AcpCommand::RefreshQuota { reply: reply_tx })
+            .unwrap();
+        let quota = timeout(TEST_TIMEOUT, reply_rx)
+            .await
+            .unwrap()
+            .unwrap()
+            .expect("expected quota");
+        assert_eq!(quota.plan.as_deref(), Some(PLAN_LABEL));
+        assert_eq!(quota.limits.len(), 1);
+        assert_eq!(quota.limits[0].percentage, Some(17));
+
+        drop(cmd_tx);
+        drop(queue_tx);
+        server_task.await.unwrap();
+        loop_task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn acp_loop_extracts_grok_meta_usage_and_context_window() {
+        const SID: &str = "s-grok";
+        const MODEL: &str = "grok-4.7";
+        const WINDOW: u32 = 256_000;
+
+        let (client_in, server_in) = duplex(16 * 1024);
+        let (server_out, client_out) = duplex(16 * 1024);
+        let (_err_w, err_r) = duplex(1024);
+        let io = Arc::new(Mutex::new(Some(AcpIo {
+            stdin: Box::new(client_in),
+            stdout: Box::new(client_out),
+            stderr: Box::new(err_r),
+            process: None,
+        })));
+
+        let (agent_tx, mut agent_rx) = unbounded_channel();
+        let (_answer_tx, answer_rx) = unbounded_channel();
+        let (queue_tx, queue_rx, notify_rx) = shared_queue::queue();
+        let (cmd_tx, cmd_rx) = unbounded_channel();
+        let cancels = RunCancels::new();
+        let ends = LoopEnds {
+            shared_history: Arc::new(ArcSwap::from_pointee(HistorySnapshot::default())),
+            agent_tx,
+            answer_rx,
+            queue: Arc::new(queue_rx),
+            notify_rx,
+            cancels: Arc::clone(&cancels),
+            mailbox: SessionMailbox::register(MakiId::generate()),
+            subagent_cancels: Arc::new(CancelMap::new()),
+        };
+
+        let cfg = AcpAgentConfig::parse("grok", None).unwrap();
+        let acp_loop = AcpLoop::with_spawner(
+            cfg,
+            ends,
+            cmd_rx,
+            None,
+            test_permissions(false),
+            AcpSessionMeta::default(),
+            AcpSessionStart::New,
+            PathBuf::from("/tmp"),
+            Box::new(move |_| {
+                io.lock()
+                    .unwrap()
+                    .take()
+                    .ok_or_else(|| io::Error::other("already spawned"))
+            }),
+        );
+        let loop_task = tokio::spawn(acp_loop.run());
+
+        let server_task = tokio::spawn(async move {
+            let mut reader = BufReader::new(server_in).lines();
+            let mut writer = server_out;
+
+            let init_msg = read_rpc(&mut reader).await;
+            write_rpc(
+                &mut writer,
+                &json!({
+                    "jsonrpc": JSONRPC_VERSION,
+                    "id": init_msg["id"],
+                    "result": {
+                        "protocolVersion": 1,
+                        "agentCapabilities": {},
+                        "_meta": {
+                            "modelState": {
+                                "currentModelId": MODEL,
+                                "availableModels": [
+                                    { "modelId": MODEL, "_meta": { "totalContextTokens": WINDOW } }
+                                ]
+                            }
+                        }
+                    }
+                }),
+            )
+            .await;
+
+            let new_msg = read_rpc(&mut reader).await;
+            write_rpc(
+                &mut writer,
+                &json!({
+                    "jsonrpc": JSONRPC_VERSION,
+                    "id": new_msg["id"],
+                    "result": { "sessionId": SID }
+                }),
+            )
+            .await;
+
+            let prompt_msg = read_rpc(&mut reader).await;
+            write_rpc(
+                &mut writer,
+                &json!({
+                    "jsonrpc": JSONRPC_VERSION,
+                    "id": prompt_msg["id"],
+                    "result": {
+                        "stopReason": "end_turn",
+                        "_meta": {
+                            "modelId": MODEL,
+                            "usage": {
+                                "inputTokens": 19877,
+                                "outputTokens": 32,
+                                "totalTokens": 19909,
+                                "cachedReadTokens": 2560,
+                                "reasoningTokens": 31,
+                                "modelUsage": {
+                                    "grok-4.7": {
+                                        "inputTokens": 19877,
+                                        "outputTokens": 32,
+                                        "totalTokens": 19909,
+                                        "cachedReadTokens": 2560,
+                                        "reasoningTokens": 31
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }),
+            )
+            .await;
+        });
+
+        queue_tx.push(QueueItem::Message(QueuedInput {
+            text: "hi".into(),
+            input: make_input("hi"),
+            run_id: 1,
+            displayed: true,
+        }));
+
+        let mut tc = None;
+        while let Some(env) = timeout(TEST_TIMEOUT, agent_rx.recv()).await.unwrap() {
+            match env.event {
+                AgentEvent::TurnComplete(event) => tc = Some(*event),
+                AgentEvent::Done { .. } => break,
+                _ => {}
+            }
+        }
+        let tc = tc.expect("expected TurnComplete for Grok");
+        assert_eq!(tc.model, MODEL);
+        assert_eq!(tc.context_window, WINDOW);
+        assert_eq!(tc.context_size, Some(19909));
+        assert_eq!(tc.usage.input, 17317);
+        assert_eq!(tc.usage.cache_read, 2560);
+        assert_eq!(tc.usage.output, 32);
 
         drop(cmd_tx);
         drop(queue_tx);
