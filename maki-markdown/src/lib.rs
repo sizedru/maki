@@ -626,7 +626,9 @@ fn try_file_link(text: &str, pos: usize) -> Option<(String, usize)> {
         return None;
     }
     let url_start = i + 2;
-    if !text[url_start..].starts_with(FILE_URL_SCHEME) {
+    let is_file_scheme = text[url_start..].starts_with(FILE_URL_SCHEME);
+    let is_abs_path = text[url_start..].starts_with('/') && !text[url_start..].starts_with("//");
+    if !is_file_scheme && !is_abs_path {
         return None;
     }
     let mut depth = 1usize;
@@ -648,13 +650,16 @@ fn try_file_link(text: &str, pos: usize) -> Option<(String, usize)> {
         return None;
     }
 
+    let url = &text[url_start..j];
+    if is_abs_path && (url.len() <= 1 || url.bytes().any(|b| b.is_ascii_whitespace())) {
+        return None;
+    }
     let raw_label = &text[pos + 1..i];
     let label = raw_label
         .strip_prefix('`')
         .and_then(|s| s.strip_suffix('`'))
         .filter(|s| !s.is_empty())
         .unwrap_or(raw_label);
-    let url = &text[url_start..j];
     let rendered = match file_link_lines(url) {
         Some(lines) if !label.contains(':') && !label.contains("#L") => format!("{label}:{lines}"),
         _ => label.to_owned(),
@@ -663,9 +668,16 @@ fn try_file_link(text: &str, pos: usize) -> Option<(String, usize)> {
 }
 
 fn file_link_lines(url: &str) -> Option<String> {
-    let (_, fragment) = url.split_once('#')?;
-    let rest = fragment.strip_prefix('L')?;
-    if let Some((start, end)) = rest.split_once('-') {
+    if let Some((_, fragment)) = url.split_once('#') {
+        let rest = fragment.strip_prefix('L')?;
+        return parse_line_spec(rest);
+    }
+    let (_, tail) = url.rsplit_once(':')?;
+    parse_line_spec(tail)
+}
+
+fn parse_line_spec(spec: &str) -> Option<String> {
+    if let Some((start, end)) = spec.split_once('-') {
         let end = end.strip_prefix('L').unwrap_or(end);
         if !start.is_empty()
             && start.bytes().all(|b| b.is_ascii_digit())
@@ -676,8 +688,8 @@ fn file_link_lines(url: &str) -> Option<String> {
         }
         return None;
     }
-    if !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit()) {
-        return Some(rest.to_owned());
+    if !spec.is_empty() && spec.bytes().all(|b| b.is_ascii_digit()) {
+        return Some(spec.to_owned());
     }
     None
 }
@@ -1346,9 +1358,20 @@ mod tests {
     #[test_case("[main.rs](file:///repo/src/main.rs#L42)", "main.rs:42" ; "single_line_anchor")]
     #[test_case("[main.rs](file:///repo/src/main.rs#L10-L20)", "main.rs:10-20" ; "line_range_anchor")]
     #[test_case("[main.rs:10](file:///repo/src/main.rs#L10)", "main.rs:10" ; "label_already_has_line")]
+    #[test_case("[GOAL.md](/home/agent/Projects/repo/GOAL.md)", "GOAL.md" ; "bare_absolute_path")]
+    #[test_case("[main.go](/home/agent/repo/main.go#L15-L25)", "main.go:15-25" ; "bare_path_hash_range")]
+    #[test_case("[main.go](/home/agent/repo/main.go:42)", "main.go:42" ; "bare_path_colon_line")]
     fn file_links_render_as_inline_code(input: &str, expected: &str) {
         let spans = parse_inline(input);
         assert_eq!(spans, vec![InlineSpan::code(expected, Emphasis::default())]);
+    }
+
+    #[test_case("[docs](//example.com/path)" ; "protocol_relative_url")]
+    #[test_case("[root](/)" ; "bare_root_slash")]
+    #[test_case("[note](/has spaces/file.txt)" ; "path_with_spaces")]
+    fn non_file_slash_links_stay_plain_text(input: &str) {
+        let spans = parse_inline(input);
+        assert_eq!(span_text(&spans), input);
     }
 
     #[test]

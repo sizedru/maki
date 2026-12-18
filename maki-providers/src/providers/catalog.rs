@@ -89,6 +89,7 @@ const PRICING_PROVIDERS: &[&str] = &[
     "google",
     "xai",
     "mistral",
+    "meta",
     "zai",
     "deepseek",
     "opencode",

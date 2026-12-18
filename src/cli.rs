@@ -242,7 +242,7 @@ pub struct Cli {
     #[arg(long, hide = true)]
     pub thinking_display: Option<String>,
 
-    /// Run TUI as an ACP client connected to an external agent (presets: agy, claude, codex, mistral, grok, opencode, opencode2; or any command)
+    /// Run TUI as an ACP client connected to an external agent (presets: agy, claude, codex, mistral, grok, opencode, opencode2, muse; or any command)
     #[arg(long, value_name = "AGENT")]
     pub acp_agent: Option<String>,
 

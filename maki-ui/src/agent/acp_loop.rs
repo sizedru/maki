@@ -92,6 +92,7 @@ const ACP_AGENT_PRESETS: &[(&str, &str)] = &[
     ("grok", "grok agent stdio"),
     ("opencode", "opencode acp"),
     ("opencode2", "opencode2 acp"),
+    ("muse", "muse acp"),
 ];
 const STDERR_TAIL_LIMIT: usize = 16;
 const CANCEL_GRACE: Duration = Duration::from_secs(5);
@@ -2583,6 +2584,7 @@ mod tests {
     #[test_case("grok", "grok", &["agent", "stdio"] ; "grok_preset")]
     #[test_case("opencode", "opencode", &["acp"] ; "opencode_preset")]
     #[test_case("opencode2", "opencode2", &["acp"] ; "opencode2_preset")]
+    #[test_case("muse", "muse", &["acp"] ; "muse_preset")]
     #[test_case("agy acp --verbose", "agy", &["acp", "--verbose"] ; "custom_command_not_expanded")]
     fn parse_expands_presets_and_keeps_custom_commands(
         input: &str,
