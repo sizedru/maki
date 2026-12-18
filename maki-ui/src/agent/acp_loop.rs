@@ -1,6 +1,7 @@
 use std::cmp::Reverse;
 use std::collections::{HashMap, VecDeque};
 use std::env;
+use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -74,6 +75,10 @@ const METHOD_LEGACY_AUTH_STATUS_UPDATE: &str = "_auth/status_update";
 const METHOD_XAI_SESSION_NOTIFICATION: &str = "_x.ai/session_notification";
 const MODEL_CONFIG_ID: &str = "model";
 const GENERIC_MODEL_ALIASES: &[&str] = &["default", "auto"];
+const MUSE_AGENT_NAME: &str = "muse";
+const MUSE_SESSION_FILE: &str = "session.jsonl";
+const MUSE_EVENT_MODEL_COMPLETED: &str = "model_completed";
+const MUSE_SEARCH_MAX_DEPTH: usize = 4;
 pub(crate) const ACP_PROVIDER_SLUG: &str = "acp";
 const ACP_LABEL_PREFIX: &str = "acp:";
 const REPLAY_RUN_ID: u64 = 0;
@@ -383,8 +388,11 @@ struct AcpSession {
     _stderr_task: AbortOnDropHandle<()>,
     _process: Option<Child>,
     capabilities: AgentCapabilities,
+    agent_name: Option<String>,
     has_quota_capability: bool,
     model_context_windows: HashMap<String, u32>,
+    muse_log_path: Option<PathBuf>,
+    muse_last_seq: u64,
     session_id: SessionId,
     meta: AcpSessionMeta,
     available_modes: Vec<String>,
@@ -435,8 +443,11 @@ impl AcpSession {
             _stderr_task: stderr_task,
             _process: io.process,
             capabilities: AgentCapabilities::default(),
+            agent_name: None,
             has_quota_capability: false,
             model_context_windows: HashMap::new(),
+            muse_log_path: None,
+            muse_last_seq: 0,
             session_id: SessionId::from(String::new()),
             meta,
             available_modes: Vec::new(),
@@ -634,6 +645,7 @@ impl AcpSession {
         if let Some(cost) = self.cost {
             self.billed_cumulative_cost = cost;
         }
+        self.seed_muse_cursor();
 
         if replayed_any {
             let _ = replay_tx.send(AgentEvent::Done {
@@ -664,6 +676,7 @@ impl AcpSession {
         if let Some(cost) = self.cost {
             self.billed_cumulative_cost = cost;
         }
+        self.seed_muse_cursor();
         Ok(())
     }
 
@@ -786,6 +799,10 @@ impl AcpSession {
     }
 
     fn ingest_initialize_meta(&mut self, init_result: &Value) {
+        self.agent_name = init_result
+            .pointer("/agentInfo/name")
+            .and_then(Value::as_str)
+            .map(str::to_owned);
         self.has_quota_capability = init_result
             .pointer("/agentCapabilities/quota")
             .is_some_and(Value::is_object);
@@ -968,6 +985,47 @@ impl AcpSession {
         self.fallback_model_id.clone()
     }
 
+    fn is_muse(&self) -> bool {
+        self.agent_name
+            .as_deref()
+            .is_some_and(|name| name.eq_ignore_ascii_case(MUSE_AGENT_NAME))
+    }
+
+    fn resolve_muse_log_path(&mut self) -> Option<PathBuf> {
+        if let Some(ref path) = self.muse_log_path
+            && path.is_file()
+        {
+            return Some(path.clone());
+        }
+        let sid = self.session_id.0.as_ref();
+        if sid.is_empty() {
+            return None;
+        }
+        let root = muse_sessions_root()?;
+        let found = find_muse_session_log(&root, sid)?;
+        self.muse_log_path = Some(found.clone());
+        Some(found)
+    }
+
+    fn seed_muse_cursor(&mut self) {
+        if !self.is_muse() {
+            return;
+        }
+        if let Some(path) = self.resolve_muse_log_path() {
+            let _ = read_muse_session_usage(&path, &mut self.muse_last_seq);
+        }
+    }
+
+    fn read_muse_turn_usage(&mut self) -> Vec<(String, TokenUsage)> {
+        if !self.is_muse() {
+            return Vec::new();
+        }
+        let Some(path) = self.resolve_muse_log_path() else {
+            return Vec::new();
+        };
+        read_muse_session_usage(&path, &mut self.muse_last_seq)
+    }
+
     fn emit_turn_usage(&mut self, prompt_val: &Value, event_tx: &EventSender) {
         let mut per_model = parse_model_usage_breakdown(prompt_val);
         let top_raw = prompt_val
@@ -977,6 +1035,9 @@ impl AcpSession {
             .or_else(|| prompt_val.get("_meta").and_then(parse_raw_usage))
             .or_else(|| self.pending_turn_usage.take());
         self.pending_turn_usage = None;
+        if per_model.is_empty() && top_raw.is_none() {
+            per_model = self.read_muse_turn_usage();
+        }
 
         let primary_model = self.resolve_primary_model(prompt_val, &per_model);
         let agent_turn_cost = match self.cost {
@@ -2089,6 +2150,106 @@ fn is_generic_model_alias(model_id: &str) -> bool {
     GENERIC_MODEL_ALIASES
         .iter()
         .any(|alias| model_id.eq_ignore_ascii_case(alias))
+}
+
+fn muse_sessions_root() -> Option<PathBuf> {
+    if let Ok(xdg) = env::var("XDG_DATA_HOME")
+        && !xdg.is_empty()
+    {
+        return Some(PathBuf::from(xdg).join("muse").join("sessions"));
+    }
+    env::var("HOME")
+        .ok()
+        .filter(|h| !h.is_empty())
+        .map(|h| PathBuf::from(h).join(".local/share/muse/sessions"))
+}
+
+fn find_muse_session_log(root: &Path, session_id: &str) -> Option<PathBuf> {
+    find_muse_session_log_depth(root, session_id, 0)
+}
+
+fn find_muse_session_log_depth(dir: &Path, session_id: &str, depth: usize) -> Option<PathBuf> {
+    let direct = dir.join(session_id).join(MUSE_SESSION_FILE);
+    if direct.is_file() {
+        return Some(direct);
+    }
+    if depth >= MUSE_SEARCH_MAX_DEPTH {
+        return None;
+    }
+    let mut subdirs: Vec<PathBuf> = fs::read_dir(dir)
+        .ok()?
+        .filter_map(Result::ok)
+        .map(|e| e.path())
+        .filter(|p| {
+            p.is_dir()
+                && p.file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| !n.starts_with('.'))
+        })
+        .collect();
+    // Date folders (YYYY/MM/DD) sort descending so the current session is hit first.
+    subdirs.sort_by(|a, b| b.cmp(a));
+    for sub in subdirs {
+        if let Some(found) = find_muse_session_log_depth(&sub, session_id, depth + 1) {
+            return Some(found);
+        }
+    }
+    None
+}
+
+fn read_muse_session_usage(path: &Path, last_seq: &mut u64) -> Vec<(String, TokenUsage)> {
+    let Ok(text) = fs::read_to_string(path) else {
+        return Vec::new();
+    };
+    let mut max_seq = *last_seq;
+    let mut entries: Vec<(String, TokenUsage)> = Vec::new();
+    for line in text.lines() {
+        let Ok(obj) = serde_json::from_str::<Value>(line) else {
+            continue;
+        };
+        let seq = obj.get("sequence").and_then(Value::as_u64).unwrap_or(0);
+        if seq <= *last_seq {
+            continue;
+        }
+        max_seq = max_seq.max(seq);
+        let Some(event) = obj.pointer("/payload/event") else {
+            continue;
+        };
+        if event.get("kind").and_then(Value::as_str) != Some(MUSE_EVENT_MODEL_COMPLETED) {
+            continue;
+        }
+        let Some(usage_val) = event.get("usage") else {
+            continue;
+        };
+        let raw_input = json_u64(usage_val, &["input_tokens"]);
+        let output = json_u64(usage_val, &["output_tokens"]);
+        let cache_read = json_u64(usage_val, &["cache_read_tokens", "cached_tokens"]);
+        let cache_write = json_u64(usage_val, &["cache_write_tokens"]);
+        let fresh_input = raw_input.saturating_sub(cache_read.saturating_add(cache_write));
+        let delta = TokenUsage {
+            input: fresh_input,
+            output,
+            cache_creation: cache_write,
+            cache_read,
+            cost: None,
+        };
+        if delta == TokenUsage::default() {
+            continue;
+        }
+        let model = event
+            .get("model")
+            .and_then(Value::as_str)
+            .filter(|m| !m.is_empty())
+            .unwrap_or(MUSE_AGENT_NAME)
+            .to_owned();
+        if let Some((_, existing)) = entries.iter_mut().find(|(m, _)| *m == model) {
+            *existing += delta;
+        } else {
+            entries.push((model, delta));
+        }
+    }
+    *last_seq = max_seq;
+    entries
 }
 
 fn extract_model_options(
@@ -4217,5 +4378,105 @@ mod tests {
         drop(queue_tx);
         server_task.await.unwrap();
         loop_task.await.unwrap();
+    }
+
+    #[test]
+    fn find_muse_session_log_locates_nested_date_path() {
+        const SID: &str = "01a287a0-78bb-7ca3-943a-12720d78137b";
+        let tmp = tempfile::tempdir().unwrap();
+        let nested = tmp.path().join("2026/12/18").join(SID);
+        fs::create_dir_all(&nested).unwrap();
+        let log_path = nested.join(MUSE_SESSION_FILE);
+        fs::write(&log_path, "").unwrap();
+
+        assert_eq!(find_muse_session_log(tmp.path(), SID), Some(log_path));
+        assert_eq!(find_muse_session_log(tmp.path(), "missing-sid"), None);
+    }
+
+    #[test]
+    fn read_muse_session_usage_aggregates_new_model_completed_events_and_advances_cursor() {
+        const MODEL: &str = "muse-spark-1.3";
+        let tmp = tempfile::tempdir().unwrap();
+        let log_path = tmp.path().join(MUSE_SESSION_FILE);
+        let turn1 = [
+            json!({
+                "sequence": 42,
+                "payload": { "event": { "kind": "goal_usage_attribution" } }
+            }),
+            json!({
+                "sequence": 43,
+                "payload": {
+                    "event": {
+                        "kind": MUSE_EVENT_MODEL_COMPLETED,
+                        "model": MODEL,
+                        "usage": {
+                            "input_tokens": 35727,
+                            "output_tokens": 147,
+                            "cache_read_tokens": 0,
+                            "cache_write_tokens": 0,
+                            "reasoning_tokens": 23
+                        }
+                    }
+                }
+            }),
+            json!({
+                "sequence": 75,
+                "payload": {
+                    "event": {
+                        "kind": MUSE_EVENT_MODEL_COMPLETED,
+                        "model": MODEL,
+                        "usage": {
+                            "input_tokens": 36551,
+                            "output_tokens": 134,
+                            "cache_read_tokens": 35697,
+                            "cache_write_tokens": 0,
+                            "reasoning_tokens": 7
+                        }
+                    }
+                }
+            }),
+        ]
+        .iter()
+        .map(Value::to_string)
+        .collect::<Vec<_>>()
+        .join("\n");
+        fs::write(&log_path, format!("{turn1}\n")).unwrap();
+
+        let mut cursor = 0;
+        let first = read_muse_session_usage(&log_path, &mut cursor);
+        assert_eq!(cursor, 75);
+        assert_eq!(first.len(), 1);
+        assert_eq!(first[0].0, MODEL);
+        assert_eq!(first[0].1.input, 35727 + 854);
+        assert_eq!(first[0].1.cache_read, 35697);
+        assert_eq!(first[0].1.output, 147 + 134);
+
+        // Second read with no new events returns empty (no double-counting).
+        assert!(read_muse_session_usage(&log_path, &mut cursor).is_empty());
+
+        // Turn 2 appends seq 120: only new tokens are returned.
+        let turn2_line = json!({
+            "sequence": 120,
+            "payload": {
+                "event": {
+                    "kind": MUSE_EVENT_MODEL_COMPLETED,
+                    "model": MODEL,
+                    "usage": {
+                        "input_tokens": 40000,
+                        "output_tokens": 200,
+                        "cache_read_tokens": 39000,
+                        "cache_write_tokens": 0
+                    }
+                }
+            }
+        });
+        fs::write(&log_path, format!("{turn1}\n{turn2_line}\n")).unwrap();
+
+        let second = read_muse_session_usage(&log_path, &mut cursor);
+        assert_eq!(cursor, 120);
+        assert_eq!(second.len(), 1);
+        assert_eq!(second[0].1.input, 1000);
+        assert_eq!(second[0].1.cache_read, 39000);
+        assert_eq!(second[0].1.output, 200);
     }
 }
