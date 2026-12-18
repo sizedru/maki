@@ -9,6 +9,7 @@ use maki_agent::tools::ToolRegistry;
 use maki_config::project::{self, ProjectDecision, TrustAnswer, TrustMode, policy_grant};
 use maki_config::{Config, load_env_files};
 use maki_lua::{InitFiles, Interaction, PluginHost};
+use maki_providers::warm_catalog;
 use maki_storage::StateDir;
 
 use crate::cli::Cli;
@@ -64,6 +65,7 @@ pub async fn run(
     let relay = env::var_os(maki_acp::RELAYED_ENV).is_none();
     let storage = StateDir::resolve().context("resolve data directory")?;
     maki_providers::model_registry::load(&storage);
+    tokio::spawn(warm_catalog());
 
     let cwd = env::current_dir().unwrap_or_else(|_| ".".into());
     let launch_dir = cwd.canonicalize().unwrap_or_else(|_| cwd.clone());

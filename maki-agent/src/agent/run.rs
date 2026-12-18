@@ -1056,19 +1056,19 @@ impl<'h> Agent<'h> {
         // metered run instead of the auto-compaction turns alone. The two
         // agree on a subsidised model, which is why the event can narrow to
         // the reference figure the UI shows beside its `$0` bill.
-        self.ledger.add(
-            response.usage,
-            cost,
-            self.model.list_cost(&response.usage, self.opts.fast),
-        );
+        let fallback_cost = cost
+            .is_none()
+            .then(|| self.model.catalog_fallback_cost(&response.usage))
+            .flatten();
+        let list_cost = self
+            .model
+            .list_cost(&response.usage, self.opts.fast)
+            .or(fallback_cost);
+        self.ledger.add(response.usage, cost, list_cost);
         let subsidised_list_cost = self
             .model
             .subsidised_list_cost(&response.usage, self.opts.fast)
-            .or_else(|| {
-                cost.is_none()
-                    .then(|| self.model.catalog_fallback_cost(&response.usage))
-                    .flatten()
-            });
+            .or(fallback_cost);
         self.event_tx
             .send(AgentEvent::TurnComplete(Box::new(TurnCompleteEvent {
                 message: response.message.clone(),

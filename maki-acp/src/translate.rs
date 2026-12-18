@@ -1,7 +1,7 @@
 use std::path::{Path, PathBuf};
 
 use agent_client_protocol_schema::v1::{
-    Content, ContentBlock, ContentChunk, Cost, Diff, ImageContent, SessionUpdate, StopReason,
+    Content, ContentBlock, ContentChunk, Cost, Diff, ImageContent, Meta, SessionUpdate, StopReason,
     TextContent, ToolCall, ToolCallContent, ToolCallId, ToolCallLocation, ToolCallStatus,
     ToolCallUpdate, ToolCallUpdateFields, ToolKind, UsageUpdate,
 };
@@ -9,6 +9,7 @@ use maki_agent::tools::ToolRegistry;
 use maki_agent::types::{ToolDoneEvent, ToolOutput, ToolStartEvent, TurnCompleteEvent};
 use maki_agent::{DisplayItem, DoneReason, display_order};
 use maki_providers::{ContentBlock as MsgBlock, ImageMediaType, Message, Role as MsgRole};
+use serde_json::json;
 use tokio::fs;
 
 const MIN_FENCE_LEN: usize = 3;
@@ -18,6 +19,7 @@ const WRITE_TOOL: &str = "write";
 const MAX_DIFF_OLD_TEXT_BYTES: u64 = 256 * 1024;
 /// Model pricing is quoted in US dollars, so that is the reported currency.
 const CURRENCY: &str = "USD";
+const CATALOG_COST_SOURCE: &str = "openrouter";
 const NOTICE_ID_PREFIX: &str = "notice-";
 
 /// File-level tools report a location so the client can follow along. Directory
@@ -385,6 +387,14 @@ pub fn usage_update(event: &TurnCompleteEvent, cost_total: Option<f64>) -> Sessi
     let mut update = UsageUpdate::new(used, u64::from(event.context_window));
     if let Some(cost) = cost_total {
         update = update.cost(Cost::new(cost, CURRENCY));
+        if event.cost.is_none() && event.subsidised_list_cost.is_some() {
+            let mut meta = Meta::new();
+            meta.insert(
+                "maki".to_owned(),
+                json!({ "costSource": CATALOG_COST_SOURCE }),
+            );
+            update = update.meta(meta);
+        }
     }
     SessionUpdate::UsageUpdate(update)
 }
@@ -907,6 +917,15 @@ mod tests {
         assert_eq!(json["used"], 60_000);
         assert_eq!(json["size"], 200_000);
         assert!(json.get("cost").is_none(), "{json}");
+    }
+
+    #[test]
+    fn usage_update_marks_catalog_fallback_cost_in_meta() {
+        let mut event = turn_event(Some(60_000), 200_000, None);
+        event.subsidised_list_cost = Some(0.134);
+        let json = serde_json::to_value(usage_update(&event, Some(0.134))).unwrap();
+        assert_eq!(json["cost"]["amount"], 0.134);
+        assert_eq!(json["_meta"]["maki"]["costSource"], CATALOG_COST_SOURCE);
     }
 
     #[test]

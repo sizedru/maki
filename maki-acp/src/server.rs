@@ -37,7 +37,7 @@ use maki_config::project::{self, TrustAnswer, TrustMode, policy_grant};
 use maki_config::{MAX_SERVER_NAME_LEN, ModelPolicy, ProjectConfig, TrustConfig};
 use maki_providers::model::Model;
 use maki_providers::provider::{available_model_specs, fetch_all_models};
-use maki_providers::settle_session;
+use maki_providers::{catalog_fallback_cost_for_spec, settle_session};
 use maki_storage::StateDir;
 use maki_storage::id::{MakiId, SessionRef};
 use maki_storage::sessions::{SessionClaim, SessionError};
@@ -562,7 +562,17 @@ async fn load_session(
         &mut by_model,
         &recorded_model,
         RESTORED_FAST,
-    );
+    )
+    .or_else(|| {
+        by_model
+            .iter()
+            .filter_map(|(id, usage)| {
+                usage
+                    .subsidised_list_cost
+                    .or_else(|| catalog_fallback_cost_for_spec(id, &(*usage).into()))
+            })
+            .reduce(|total, cost| total + cost)
+    });
     let sid = start_session(
         srv,
         settings,
@@ -1308,7 +1318,7 @@ fn start_event_pump(
             // A subagent's turn spends session money even though its events
             // stay out of the transcript.
             if let AgentEvent::TurnComplete(tc) = &event {
-                cost.turn(tc.cost);
+                cost.turn(tc.cost.or(tc.subsidised_list_cost));
             }
 
             let update = match event {
@@ -1399,9 +1409,10 @@ fn start_event_pump(
                 AgentEvent::Done {
                     reason,
                     cost: ledger,
+                    list_cost,
                     ..
                 } => {
-                    cost.settle(ledger);
+                    cost.settle(ledger.or(list_cost));
                     tool_inputs.clear();
                     if let Some(id) = finish_turn(&pending) {
                         let resp = PromptResponse::new(translate::map_done_reason(reason));
@@ -1424,7 +1435,7 @@ fn start_event_pump(
                     // and the pump lives as long as the session, so without this the
                     // whole file a `write` was carrying stays pinned forever.
                     tool_inputs.clear();
-                    cost.settle(totals.cost);
+                    cost.settle(totals.cost.or(totals.list_cost));
                     if let Some(id) = finish_turn(&pending) {
                         let mut error = if auth {
                             AcpError::auth_required()
@@ -2642,6 +2653,57 @@ mod tests {
         assert_eq!(
             last["params"]["update"]["cost"]["amount"].as_f64(),
             Some(RECORDED_COST + LEDGER_COST + TURN_COST)
+        );
+    }
+
+    #[tokio::test]
+    async fn event_pump_forwards_catalog_fallback_cost_across_turns() {
+        const FALLBACK_COST: f64 = 0.045;
+        let (srv, .., mut out_rx) = test_server();
+        let make_fallback_turn = || {
+            let mut tc = turn_complete(0.0);
+            tc.cost = None;
+            tc.subsidised_list_cost = Some(FALLBACK_COST);
+            tc
+        };
+        run_pump(&srv, None, |sender| {
+            sender
+                .send(AgentEvent::TurnComplete(make_fallback_turn()))
+                .unwrap();
+            sender
+                .send(AgentEvent::Done {
+                    usage: maki_providers::TokenUsage::default(),
+                    cost: None,
+                    list_cost: Some(FALLBACK_COST),
+                    context_size: 0,
+                    context_window: CONTEXT_WINDOW,
+                    num_turns: 1,
+                    reason: DoneReason::EndTurn,
+                })
+                .unwrap();
+            sender
+                .send(AgentEvent::TurnComplete(make_fallback_turn()))
+                .unwrap();
+        })
+        .await;
+
+        let updates = drain(&mut out_rx);
+        assert_eq!(updates.len(), 2);
+        assert_eq!(
+            updates[0]["params"]["update"]["cost"]["amount"].as_f64(),
+            Some(FALLBACK_COST)
+        );
+        assert_eq!(
+            updates[0]["params"]["update"]["_meta"]["maki"]["costSource"].as_str(),
+            Some("openrouter")
+        );
+        assert!(
+            (updates[1]["params"]["update"]["cost"]["amount"]
+                .as_f64()
+                .unwrap()
+                - 2.0 * FALLBACK_COST)
+                .abs()
+                < 1e-9
         );
     }
 
